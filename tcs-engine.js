@@ -1,15 +1,15 @@
 // =========================================================
 // RWA PAID TEST SERIES - ULTRA PRO TCS CBT ENGINE (tcs-engine.js)
 // Upgraded Dual-Engine:
-// 1. New RWA v1 Server (apiSections, Fixed Sectional Timing, .bin Proxy, 0 Neg Marks)
-// 2. Old Fallback Kept Intact (terms.json + attempt.json + Multi-Worker Failover)
-// 3. Locked Test Fallback from MongoDB Cloud Vault + Device IDB Cache
-// 4. Auto Cloud Vault Backup whenever ANY Token unlocks a New/Locked Test
+// 1. Fast Direct MongoDB Cloud Vault Load for Vault-Ready Tests
+// 2. New RWA v1 Server (apiSections, Fixed Sectional Timing, .bin Proxy, 0 Neg Marks)
+// 3. Old Legacy Fallback Kept Intact (terms.json + attempt.json + Multi-Worker)
+// 4. Auto MongoDB Vault Backup whenever ANY Token unlocks a New/Locked Test
 // 5. All Pro Features: Strict Mode, 4-Colour Heatmap, Spline Waveform,
 //    1-v-1 Challenge, Offline Submit Queue & Branded Scorecard PNG
 // =========================================================
 
-let NEXT_BUILD_ID = localStorage.getItem("rwa_next_build_id") || "TDvVxPHlB8LGPavKJeaEV";
+let NEXT_BUILD_ID = localStorage.getItem("rwa_next_build_id") || "F-ERQCLcWoGEOcERgI52K";
 const RWA_V1_RAW_PROXY = "https://wild-surf-3c1b.miniappr22.workers.dev/proxy?url=";
 const RWA_TERMS_WORKERS = [
     "https://test.src22420.workers.dev/?url=",
@@ -401,10 +401,11 @@ window.discardAndCloseTest = function() { clearPausedTestState(); window.closeTc
 
 // =========================================================
 // DUAL-ENGINE LOADER:
-// 1. NEW RWA v1 (.bin / .json + apiSections)
-// 2. OLD LEGACY KEPT INTACT (terms.json + attempt.json via Multi-Worker)
-// 3. LOCKED TEST FETCH FROM MONGODB CLOUD VAULT + IDB FALLBACK
-// 4. AUTOMATIC VAULT BACKUP WHENEVER ANY TOKEN UNLOCKS A NEW/LOCKED TEST
+// 1. FAST DIRECT MONGODB VAULT LOAD FOR VAULT TESTS (_fromVault)
+// 2. NEW RWA v1 (.bin / .json + apiSections)
+// 3. OLD LEGACY KEPT INTACT (terms.json + attempt.json via Multi-Worker)
+// 4. LOCKED TEST FETCH FROM MONGODB CLOUD VAULT + IDB FALLBACK
+// 5. AUTOMATIC VAULT BACKUP WHENEVER ANY TOKEN UNLOCKS A NEW/LOCKED TEST
 // =========================================================
 function getLoggedInUserAuthDetails() {
     let tokObj = (tcsState.testMeta && tcsState.testMeta.tokenObj) || (window.state && window.state.activeTokenObj) || (Array.isArray(window.USER_TOKENS) && window.USER_TOKENS[0]) || null;
@@ -502,7 +503,6 @@ function backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, ex
     const seriesId = String(t.seriesId || t.test_series_id || (window.state && window.state.activeSeriesId) || "").trim();
     const subjectId = String((window.state && window.state.activeTsSubId) || "-1").trim();
 
-    // Strip private user token before backing up test metadata
     const cleanMeta = { ...(exactTestMeta || t) };
     delete cleanMeta.tokenObj;
 
@@ -529,7 +529,6 @@ function backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, ex
         keepalive: true
     }).then(res => {
         if (!res.ok) {
-            // Fallback endpoint name in case backend uses /api/vault/save_test
             window.rwaSecureFetch(`${apiBase}/api/vault/save_test`, {
                 method: "POST",
                 body: payload,
@@ -574,6 +573,30 @@ async function fetchQuestionsUrlWithFallbacks(rawUrl) {
 async function fetchQuestionsAndSectionsForMeta(t) {
     let exactTestMeta = { ...t }, pagePropsObj = null, loadedQuestions = [], externalSecMap = {}, orderedServerSections = [];
 
+    // 0. FAST PATH: Agar test Vault se mark hai (_fromVault), toh seedha MongoDB Vault se load karo!
+    if (t._fromVault && !t.test_questions_url) {
+        const directVault = await fetchTestFromCloudVault(t.id);
+        if (directVault && Array.isArray(directVault.questions) && directVault.questions.length > 0) {
+            exactTestMeta = { ...(directVault.terms_meta || {}), ...exactTestMeta };
+            (directVault.sections || []).forEach((sec, idx) => {
+                const sid = String(sec.secId || sec.section_id || (idx + 1));
+                const secInfo = { ...sec, secId: sid, orderIndex: typeof sec.orderIndex === "number" ? sec.orderIndex : idx };
+                orderedServerSections.push(secInfo);
+                externalSecMap[sid] = secInfo;
+            });
+            const defPos = parseMarksSafe(exactTestMeta.positive_marks, 2);
+            const defNeg = parseMarksSafe(exactTestMeta.negative_marks, 0);
+            loadedQuestions = directVault.questions.map(q => ({
+                ...q,
+                positive_marks: parseMarksSafe(q.positive_marks, defPos),
+                negative_marks: parseMarksSafe(q.negative_marks, defNeg)
+            }));
+            saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exactTestMeta);
+            if (typeof window.tsToast === "function") window.tsToast("☁️ MongoDB Vault se Test load ho gaya!", "success");
+            return { loadedQuestions, externalSecMap, orderedServerSections, exactTestMeta, pagePropsObj };
+        }
+    }
+
     // 1. NEW RWA v1 Server API Sections (Exact Order, Optional & Fixed Sectional Timing)
     if (Array.isArray(t.apiSections) && t.apiSections.length > 0) {
         t.apiSections.forEach((sec, idx) => {
@@ -609,7 +632,6 @@ async function fetchQuestionsAndSectionsForMeta(t) {
     let loadedFromLiveServer = loadedQuestions.length > 0;
 
     // 3. OLD LEGACY FALLBACK KEPT INTACT (terms.json & attempt.json via Multi-Worker)
-    // Runs if v1 questions were locked/empty OR if v1 had no section metadata
     if (loadedQuestions.length === 0 || orderedServerSections.length === 0) {
         const rawJsonData = await fetchRwaNextTermsData(t);
         if (rawJsonData && rawJsonData.pageProps) {
@@ -678,13 +700,11 @@ async function fetchQuestionsAndSectionsForMeta(t) {
             backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, exactTestMeta);
         }
     } else if (vaultHasQuestions) {
-        // Test was LOCKED on live server / all tokens -> Serve seamlessly from MongoDB Cloud Vault!
         loadedQuestions = vaultDoc.questions;
         exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...exactTestMeta };
         saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exactTestMeta);
         if (typeof window.tsToast === "function") window.tsToast("☁️ MongoDB Vault se Test unlock hokar load hua!", "success");
     } else if (typeof window.rwaIdbGet === "function") {
-        // Final fallback: Device IndexedDB Edge Cache
         const localDoc = await window.rwaIdbGet(`vault_local_test_${t.id}`);
         if (localDoc && Array.isArray(localDoc.questions) && localDoc.questions.length > 0) {
             loadedQuestions = localDoc.questions;
