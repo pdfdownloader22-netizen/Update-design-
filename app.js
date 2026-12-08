@@ -1509,7 +1509,7 @@ window.submitResetPasswordAndLogin = async function() {
     );
 };
 
-async async function completePostLoginFlow() {
+async function completePostLoginFlow() {
     window.state.activeTokenObj = window.USER_TOKENS[0];
     syncAuthCookiesFromActiveToken(window.state.activeTokenObj);
     updateTokenBadge();
