@@ -1740,12 +1740,178 @@ async function openTestSeriesSubjects(tsId, tsTitle) {
     grid.innerHTML = "";
     subs.forEach(s => {
         const sname = (s.subject_name || "Mock Tests").replace(/'/g, "");
+async function openTestSeriesExplorer(mode = "paid_ts", forceRefresh = false) {
+    window.state.tsMode = "paid_ts";
+    window.state.view = "ts_list";
+    window.state.activeComboId = null;
+    window.state.activeComboTitle = "";
+    updateExplorerHeaderMode();
+    window.showSlide("slideExplorer");
+
+    const grid = document.getElementById("mainGrid");
+    const primaryTok = window.USER_TOKENS[0] || null;
+    window.state.activeTokenObj = primaryTok;
+
+    if (!forceRefresh) {
+        const cached = readTsListCache();
+        if (cached && cached.length > 0) { drawPaidSeriesCards(cached, true); return; }
+    }
+
+    renderTsSkeletonCards(grid, 6);
+
+    const allTokens = await getAllTokensForSeries(forceRefresh);
+    const ownedMap = {};
+    const ownedTasks = allTokens.map(async tokObj => {
+        const res = await fetchNewApiJSON(`/api/v1/app/me/test-series-ids`, tokObj);
+        if (res && Array.isArray(res.ids)) {
+            res.ids.forEach(rawId => {
+                const sid = String(rawId);
+                if (!ownedMap[sid]) {
+                    ownedMap[sid] = tokObj;
+                    window.state.seriesTokenMap[sid] = tokObj;
+                }
+            });
+        }
+    });
+
+    const [storefrontItems, vaultSeries] = await Promise.all([
+        fetchPaginatedItems(`/api/v1/storefront/test-series?kind=test_series&access=paid&limit=30`, null, 6),
+        fetchVaultSeriesFallback(),
+        ...ownedTasks
+    ]);
+
+    const ownedIds = Object.keys(ownedMap);
+    const ownedSet = new Set(ownedIds);
+    let liveCombined = Array.isArray(storefrontItems) ? [...storefrontItems] : [];
+
+    if (ownedIds.length > 0) {
+        const existingSet = new Set(liveCombined.map(x => String(x.id)));
+        const missingOwned = ownedIds.filter(id => !existingSet.has(id));
+        if (missingOwned.length > 0) {
+            const extra = await Promise.all(
+                missingOwned.map(id => fetchNewApiJSON(`/api/v1/app/test-series/${id}`, ownedMap[id] || primaryTok))
+            );
+            liveCombined = [...extra.filter(d => d && d.id), ...liveCombined];
+        }
+    }
+
+    const normalizedLive = liveCombined.map(ts => ({
+        ...ts,
+        id: String(ts.id),
+        title: ts.title || "Paid Test Series",
+        logo: (ts.thumbnailUrl || ts.logo || "").replace(/\\\//g, "/"),
+        paidtest: String(ts.testCount || ts.paidtest || 0),
+        isOwned: Boolean(ts.isOwned) || ownedSet.has(String(ts.id))
+    })).sort((a, b) => Number(b.isOwned) - Number(a.isOwned));
+
+    const liveIds = new Set(normalizedLive.map(x => x.id));
+    const vaultOnly = (Array.isArray(vaultSeries) ? vaultSeries : [])
+        .filter(vs => vs && !liveIds.has(String(vs.series_id || vs.id || "")))
+        .map(vs => ({ ...vs, id: String(vs.series_id || vs.id), _fromVaultOnly: true }));
+
+    const combined = [...normalizedLive, ...vaultOnly];
+    writeTsListCache(combined);
+    drawPaidSeriesCards(combined, true);
+}
+window.openTestSeriesExplorer = openTestSeriesExplorer;
+
+async function openTestSeriesSubjects(tsId, tsTitle, comboId = null) {
+    if (window.PORTAL_KILL_SWITCHES && window.PORTAL_KILL_SWITCHES.paid_test_series === false) {
+        return window.showRwaPopup({ title: "Module Paused", message: "Paid Test Series abhi Admin dwara temporarily pause ki gayi hai.", type: "warn" });
+    }
+    window.state.activeSeriesId = String(tsId);
+    window.state.activeSeriesTitle = tsTitle;
+    window.state.activeComboId = comboId ? String(comboId) : null;
+    window.switchAppTab("tests");
+
+    const grid = document.getElementById("mainGrid");
+    document.getElementById("crumbText").textContent = comboId ? `Combo #${comboId} • Series #${tsId}` : `Test Series #${tsId}`;
+    document.getElementById("headingText").textContent = tsTitle;
+    const innerInp = document.getElementById("innerSearchBox"); if (innerInp) innerInp.value = "";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (typeof window.tsLogActivity === "function") window.tsLogActivity("OPEN_SERIES", `${tsTitle} (#${tsId})`);
+
+    renderTsSkeletonCards(grid, 4);
+
+    const useTok = getSeriesBoundToken(tsId);
+    window.state.activeTokenObj = useTok;
+    const query = comboId ? `?comboId=${encodeURIComponent(comboId)}` : "";
+
+    const [detail, vaultSubs] = await Promise.all([
+        fetchNewApiJSON(`/api/v1/app/test-series/${tsId}${query}`, useTok),
+        fetchVaultFoldersFallback(tsId)
+    ]);
+
+    if (detail && detail.isCombo && Array.isArray(detail.comboSeries) && detail.comboSeries.length > 0) {
+        window.state.view = "ts_combo";
+        window.state.activeComboId = String(tsId);
+        window.state.activeComboTitle = tsTitle;
+        updateExplorerHeaderMode();
+
+        grid.innerHTML = "";
+        detail.comboSeries.forEach(sub => {
+            if (window.state.seriesTokenMap[String(tsId)]) {
+                window.state.seriesTokenMap[String(sub.id)] = window.state.seriesTokenMap[String(tsId)];
+            }
+            const subTitle = (sub.title || "Sub Series").replace(/'/g, "");
+            const logo = (sub.thumbnailUrl || "https://placehold.co/600x320/4f46e5/ffffff?text=Series").replace(/\\\//g, "/");
+            grid.innerHTML += `
+                <div onclick="openTestSeriesSubjects('${sub.id}', '${subTitle}', '${tsId}')" class="grid-card cursor-pointer flex flex-col justify-between">
+                    <div>
+                        <img src="${logo}" onerror="this.src='https://placehold.co/600x320/4f46e5/ffffff?text=Series'" class="w-full h-40 object-cover">
+                        <div class="p-4 pb-2">
+                            <div class="flex justify-between items-center gap-2">
+                                <span class="px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-900 text-[10px] font-black">SUB-SERIES #${sub.id}</span>
+                                <span class="px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-900 text-[10px] font-black">${sub.testCount || 0} Tests</span>
+                            </div>
+                            <h3 class="font-black text-base mt-2 leading-snug">${sub.title}</h3>
+                        </div>
+                    </div>
+                    <div class="p-4 pt-2 flex justify-end"><button type="button" class="btn-watch text-xs">Open Folders →</button></div>
+                </div>`;
+        });
+        return;
+    }
+
+    window.state.view = "ts_subjects";
+    updateExplorerHeaderMode();
+    const liveFolders = (detail && Array.isArray(detail.folders)) ? detail.folders.map(f => ({
+        subjectid: String(f.id),
+        subject_name: f.title || "Folder",
+        subject_logo: (f.imageUrl || "").replace(/\\\//g, "/"),
+        testCount: f.testCount || 0
+    })) : [];
+
+    const seenSub = new Set(), subs = [];
+    [...liveFolders, ...(Array.isArray(vaultSubs) ? vaultSubs : [])].forEach(s => {
+        const sid = s && String(s.subjectid || s.subject_id || "").trim();
+        if (sid && !seenSub.has(sid)) { seenSub.add(sid); subs.push({ ...s, subjectid: sid }); }
+    });
+
+    if (!subs.length || (subs.length === 1 && String(subs[0].subjectid) === "-1")) {
+        openTestSeriesTitles(tsId, "-1", tsTitle, comboId);
+        return;
+    }
+
+    const safeSeriesTitle = tsTitle.replace(/'/g, "");
+    grid.innerHTML = `
+        <div onclick="openTestSeriesTitles('${tsId}', '-1', 'All Tests - ${safeSeriesTitle}', '${comboId || ""}')" class="grid-card p-4 flex items-center gap-4 cursor-pointer">
+            <div class="w-16 h-16 rounded-2xl bg-indigo-600 text-white font-black text-lg flex items-center justify-center shadow-md shrink-0">ALL</div>
+            <div class="flex-1 min-w-0">
+                <span class="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-black">ALL TESTS (${(detail && detail.testCount) || 0})</span>
+                <h4 class="font-black text-base mt-1 truncate">📂 View All Tests Together</h4>
+                <p class="text-xs text-blue-600 dark:text-sky-400 font-extrabold mt-1">Open All Mock Tests →</p>
+            </div>
+        </div>`;
+
+    subs.forEach(s => {
+        const sname = (s.subject_name || "Mock Tests").replace(/'/g, "");
         const logo = (s.subject_logo || `https://placehold.co/80x80/4f46e5/ffffff?text=${encodeURIComponent(sname.slice(0, 3))}`).replace(/\\\//g, "/");
         grid.innerHTML += `
-            <div onclick="openTestSeriesTitles('${tsId}', '${s.subjectid}', '${sname}')" class="grid-card p-4 flex items-center gap-4 cursor-pointer">
+            <div onclick="openTestSeriesTitles('${tsId}', '${s.subjectid}', '${sname}', '${comboId || ""}')" class="grid-card p-4 flex items-center gap-4 cursor-pointer">
                 <img src="${logo}" onerror="this.src='https://placehold.co/80x80/4f46e5/ffffff?text=FOLDER'" class="w-16 h-16 rounded-2xl object-cover shadow-md shrink-0">
                 <div class="flex-1 min-w-0">
-                    <span class="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-black">FOLDER #${s.subjectid}</span>
+                    <span class="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-black">FOLDER #${s.subjectid}${s.testCount ? ` • ${s.testCount} Tests` : ""}</span>
                     <h4 class="font-black text-base mt-1 truncate">📂 ${s.subject_name}</h4>
                     <p class="text-xs text-blue-600 dark:text-sky-400 font-extrabold mt-1">Open Folder Tests →</p>
                 </div>
@@ -1754,8 +1920,12 @@ async function openTestSeriesSubjects(tsId, tsTitle) {
 }
 window.openTestSeriesSubjects = openTestSeriesSubjects;
 
-async function openTestSeriesTitles(tsId, subId, subName) {
-    window.state.view = "ts_tests"; window.state.activeSeriesId = tsId; window.state.activeTsSubId = String(subId); window.state.activeTsSubName = subName;
+async function openTestSeriesTitles(tsId, subId, subName, comboId = null) {
+    window.state.view = "ts_tests";
+    window.state.activeSeriesId = String(tsId);
+    window.state.activeTsSubId = String(subId);
+    window.state.activeTsSubName = subName;
+    if (comboId) window.state.activeComboId = String(comboId);
     window.state.activeTestFilter = "all";
     document.querySelectorAll("#testFilterChipsBar .cat-pill").forEach((b, i) => b.classList.toggle("active", i === 0));
     window.switchAppTab("tests"); updateExplorerHeaderMode();
@@ -1768,27 +1938,41 @@ async function openTestSeriesTitles(tsId, subId, subName) {
     const grid = document.getElementById("mainGrid");
     renderTsSkeletonCards(grid, 6);
 
-    const useTok = window.state.activeTokenObj || window.USER_TOKENS[0] || null;
-    const uid = (useTok && useTok.userId) || (useTok && extractUidFromJwt(useTok.token)) || "2321546";
-    const ep = `/get/test_titlev2?testseriesid=${tsId}&subject_id=${subId}&chapter_id=-1&userid=${uid}&search=&start=-1`;
+    const useTok = getSeriesBoundToken(tsId);
+    window.state.activeTokenObj = useTok;
+    const params = new URLSearchParams({ limit: "50" });
+    if (window.state.activeComboId) params.set("comboId", window.state.activeComboId);
+    if (String(subId) !== "-1") params.set("folderId", String(subId));
 
-    let [liveList, vaultList] = await Promise.all([
-        fetchAPIWithToken(ep, useTok, () => []),
+    let [rawLive, vaultList] = await Promise.all([
+        fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok, 8),
         fetchVaultTitlesFallback(tsId, subId)
     ]);
 
-    if ((!liveList || liveList.length === 0) && String(subId) !== "-1") {
-        liveList = await fetchAPIWithToken(`/get/test_titlev2?testseriesid=${tsId}&subject_id=${subId}&userid=${uid}&search=&start=-1`, useTok, () => []);
+    if ((!rawLive || !rawLive.length) && String(subId) !== "-1") {
+        params.delete("folderId");
+        rawLive = await fetchPaginatedItems(`/api/v1/app/test-series/${tsId}/tests?${params.toString()}`, useTok, 8);
     }
 
-    // Merge live + cloud vault tests (deleted upstream tests stay live from Cloud Vault!)
+    const normalizedLive = (Array.isArray(rawLive) ? rawLive : []).map(t => ({
+        ...t,
+        id: String(t.id),
+        title: t.title || "Mock Test",
+        time: String(t.durationMinutes || t.time || 60),
+        questions: t.questionCount || t.questions || 0,
+        marks: t.maxMarks || t.marks || 0,
+        positive_marks: t.marksPerQuestion !== undefined ? t.marksPerQuestion : 2,
+        negative_marks: t.negativeMarks !== undefined ? t.negativeMarks : 0,
+        free_flag: t.isFree ? "1" : "0",
+        locked: Boolean(t.locked),
+        pdf_url: t.pdfUrl || t.pdf_url || "",
+        test_series_id: String(tsId)
+    })).sort((a, b) => Number(a.locked) - Number(b.locked));
+
     const seenT = new Set(), mergedList = [];
-    [...(Array.isArray(liveList) ? liveList : []), ...(Array.isArray(vaultList) ? vaultList : [])].forEach(t => {
+    [...normalizedLive, ...(Array.isArray(vaultList) ? vaultList : [])].forEach(t => {
         const tid = t && String(t.id || t.test_id || "").trim();
-        if (tid && !seenT.has(tid)) {
-            seenT.add(tid);
-            mergedList.push({ ...t, id: tid });
-        }
+        if (tid && !seenT.has(tid)) { seenT.add(tid); mergedList.push({ ...t, id: tid }); }
     });
 
     window.state.lastRenderedTestList = mergedList;
