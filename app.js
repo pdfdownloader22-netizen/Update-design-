@@ -1517,11 +1517,27 @@ function handleGlobalBack() {
     if (window.state.currentSlide === "slideTestAttempt") { window.exitCbtTest(); return; }
     if (window.state.currentSlide === "slideExplorer") {
         if (window.state.view === "ts_tests") {
-            if (window.state.activeTsSubId === "-1") openTestSeriesExplorer("paid_ts", false);
-            else openTestSeriesSubjects(window.state.activeSeriesId, window.state.activeSeriesTitle);
+            if (window.state.activeTsSubId === "-1") {
+                if (window.state.activeComboId) openTestSeriesSubjects(window.state.activeComboId, window.state.activeComboTitle || "Combo Series", null);
+                else openTestSeriesExplorer("paid_ts", false);
+            } else {
+                openTestSeriesSubjects(window.state.activeSeriesId, window.state.activeSeriesTitle, window.state.activeComboId);
+            }
             return;
         }
-        if (window.state.view === "ts_subjects") { openTestSeriesExplorer("paid_ts", false); return; }
+        if (window.state.view === "ts_subjects") {
+            if (window.state.activeComboId && String(window.state.activeComboId) !== String(window.state.activeSeriesId)) {
+                openTestSeriesSubjects(window.state.activeComboId, window.state.activeComboTitle || "Combo Series", null);
+            } else {
+                openTestSeriesExplorer("paid_ts", false);
+            }
+            return;
+        }
+        if (window.state.view === "ts_combo") {
+            window.state.activeComboId = null;
+            openTestSeriesExplorer("paid_ts", false);
+            return;
+        }
         openTestSeriesExplorer("paid_ts", false);
     }
 }
