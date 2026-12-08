@@ -2081,7 +2081,76 @@ window.launchCbtTest = async function(tKey) {
         return window.showRwaPopup({ title: "Module Paused", message: "Tests abhi temporarily paused hain.", type: "warn" });
     }
     if (!isUserLoggedIn() || checkAndHandleExpiredToken(false)) { window.state.pendingTestKey = tKey; openLoginModal(); return; }
-    if (window.state.testMap[tKey]) window.state.testMap[tKey].tokenObj = window.USER_TOKENS[0];
+
+    const t = window.state.testMap[tKey];
+    if (!t) return;
+
+    const primaryTok = t.tokenObj || getSeriesBoundToken(t.seriesId) || window.USER_TOKENS[0];
+
+    const applyAttemptPayload = (attempt, tokObj) => {
+        t.attemptId = attempt.attemptId || (t.myAttempt && t.myAttempt.attemptId) || "";
+        t.test_questions_url = attempt.questionsUrl;
+        t.tokenObj = tokObj;
+        t.questions = attempt.questionCount || t.questions;
+        t.marks = attempt.maxMarks || t.marks;
+        if (attempt.marksPerQuestion !== undefined) t.positive_marks = attempt.marksPerQuestion;
+        if (attempt.negativeMarks !== undefined) t.negative_marks = attempt.negativeMarks;
+        if (Array.isArray(attempt.sections)) t.apiSections = attempt.sections;
+        if (attempt.settings) {
+            t.apiSettings = attempt.settings;
+            if (attempt.settings.restrictPartSwitching) t.restrict_part_switching = "1";
+        }
+        const secList = Array.isArray(t.apiSections) ? t.apiSections : [];
+        const hasFixedSec = secList.length > 1 && secList.every(s => s.fixedTiming && Number(s.durationMinutes) > 0);
+        t.time = hasFixedSec ? secList.map(s => Number(s.durationMinutes)).join("+") : String(attempt.durationMinutes || t.time || 60);
+    };
+
+    const tryStartAttempt = async (tokObj) => {
+        if (!tokObj || !tokObj.token) return false;
+        const assess = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}`, tokObj);
+        if (assess && typeof assess === "object") {
+            t.title = assess.title || t.title;
+            t.time = String(assess.durationMinutes || t.time || 60);
+            t.questions = assess.questionCount || t.questions;
+            t.marks = assess.maxMarks || t.marks;
+            if (assess.marksPerQuestion !== undefined) t.positive_marks = assess.marksPerQuestion;
+            if (assess.negativeMarks !== undefined) t.negative_marks = assess.negativeMarks;
+            if (Array.isArray(assess.sections)) t.apiSections = assess.sections;
+            if (assess.settings && assess.settings.restrictPartSwitching) t.restrict_part_switching = "1";
+            if (assess.locked !== undefined) t.locked = Boolean(assess.locked);
+        }
+        let attempt = await fetchNewApiJSON(`/api/v1/app/assessments/${t.id}/attempts`, tokObj, {
+            method: "POST",
+            body: "{}",
+            extraHeaders: { "Idempotency-Key": generateUUIDv4() }
+        });
+        if ((!attempt || !attempt.questionsUrl) && t.myAttempt && t.myAttempt.attemptId) {
+            attempt = await fetchNewApiJSON(`/api/v1/app/attempts/${t.myAttempt.attemptId}`, tokObj);
+        }
+        if (attempt && attempt.questionsUrl) { applyAttemptPayload(attempt, tokObj); return true; }
+        return false;
+    };
+
+    if (t.id && !t.test_questions_url) {
+        if (typeof window.tsToast === "function") window.tsToast("🔄 Test unlock aur load ho raha hai...", "info");
+        let ok = await tryStartAttempt(primaryTok);
+        if (!ok) {
+            const allToks = await getAllTokensForSeries();
+            const altToks = allToks.filter(x => !primaryTok || x.token !== primaryTok.token);
+            for (let i = 0; i < altToks.length && !ok; i += 4) {
+                const batch = altToks.slice(i, i + 4);
+                const results = await Promise.all(batch.map(tok => tryStartAttempt(tok)));
+                const winIdx = results.findIndex(Boolean);
+                if (winIdx >= 0) {
+                    ok = true;
+                    if (t.seriesId) window.state.seriesTokenMap[String(t.seriesId)] = batch[winIdx];
+                }
+            }
+        }
+        // Locked hone par bhi tcs-engine chalega (old attempt.json + MongoDB Vault se load karne ke liye)
+        t._liveLocked = !ok;
+    }
+
     if (typeof window.launchTcsCbtEngine === "function") await window.launchTcsCbtEngine(tKey);
 };
 
@@ -2094,7 +2163,7 @@ window.openTestPdf = function(tKey) {
     window.state.currentPdfUrl = t.resolvedPdf;
     if (typeof window.tsLogActivity === "function") window.tsLogActivity("OPEN_PDF", t.title || `Test #${t.id}`);
     window.showSlide("slidePdf");
-    setPdfMode("appx");
+    setPdfMode("official");
 };
 
 window.togglePdfNightMode = function() {
@@ -2106,9 +2175,9 @@ window.togglePdfNightMode = function() {
 
 function setPdfMode(mode) {
     const frame = document.getElementById("pdfFrame"), u = window.state.currentPdfUrl; if (!frame || !u) return;
-    frame.src = mode === "appx"
-        ? `https://pdfweb.classx.co.in/pdfjs-latest/web/viewer.html?file=${encodeURIComponent(u)}&save_flag=1&is_encrypted=0`
-        : `https://docs.google.com/viewer?url=${encodeURIComponent(u)}&embedded=true`;
+    frame.src = mode === "google"
+        ? `https://docs.google.com/viewer?url=${encodeURIComponent(u)}&embedded=true`
+        : `${PDF_VIEWER_BASE}?url=${encodeURIComponent(u)}&theme=dark`;
 }
 function closePdfSlide() {
     const frame = document.getElementById("pdfFrame");
