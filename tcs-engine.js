@@ -1,19 +1,24 @@
 // =========================================================
 // RWA PAID TEST SERIES - ULTRA PRO TCS CBT ENGINE (tcs-engine.js)
-// Features: Read-Only Cloud Vault Fallback (Zero Student Writes),
-// Local IDB Edge Cache, Multi-Worker Failover (502 Cooldown),
-// Strict Real-Exam Mode, 4-Colour Time-Heatmap, Section Spline
-// Waveform, 1-v-1 Friend Challenge, Offline-Safe Submit Queue &
-// Branded Scorecard PNG
+// Upgraded Dual-Engine:
+// 1. New RWA v1 Server (apiSections, Fixed Sectional Timing, .bin Proxy, 0 Neg Marks)
+// 2. Old Fallback Kept Intact (terms.json + attempt.json + Multi-Worker Failover)
+// 3. Locked Test Fallback from MongoDB Cloud Vault + Device IDB Cache
+// 4. Auto Cloud Vault Backup whenever ANY Token unlocks a New/Locked Test
+// 5. All Pro Features: Strict Mode, 4-Colour Heatmap, Spline Waveform,
+//    1-v-1 Challenge, Offline Submit Queue & Branded Scorecard PNG
 // =========================================================
 
 let NEXT_BUILD_ID = localStorage.getItem("rwa_next_build_id") || "TDvVxPHlB8LGPavKJeaEV";
+const RWA_V1_RAW_PROXY = "https://wild-surf-3c1b.miniappr22.workers.dev/proxy?url=";
 const RWA_TERMS_WORKERS = [
     "https://test.src22420.workers.dev/?url=",
+    "https://wild-surf-3c1b.miniappr22.workers.dev/proxy?url=",
     "https://proplayer.allswbatch22.workers.dev/proxy?url="
 ];
 const PAUSED_TESTS_STORAGE_KEY = "rwa_paused_tests_v1";
 const _workerDownUntil = {};
+const _backedUpVaultTestIds = new Set();
 
 (function injectExactTcsStyles() {
     if (document.getElementById("tcs-exact-fix-styles")) return;
@@ -100,9 +105,107 @@ let tcsState = {
 };
 window.tcsState = tcsState;
 
+// =========================================================
+// SAFE MARKS, OPTION CHECK & SMART SUBJECT DETECTOR
+// =========================================================
+const RWA_KNOWN_SECTION_IDS = {
+    "206": "General Awareness",
+    "207": "English",
+    "208": "General Intelligence and Reasoning",
+    "209": "Mathematics",
+    "210": "English",
+    "211": "Computer Knowledge",
+    "212": "English",
+    "213": "Hindi",
+    "215": "Basic Law/Constitution/General Knowledge",
+    "222": "Numerical & Mental Ability Test",
+    "223": "Mental Aptitude/Intelligence/Reasoning",
+    "234": "Chemistry",
+    "337": "Reasoning"
+};
+
+function parseMarksSafe(val, fallback) {
+    if (val === 0 || val === "0" || val === "0.0" || val === "0.00") return 0;
+    const n = parseFloat(val);
+    return Number.isFinite(n) ? n : fallback;
+}
+
 function stripPlainText(html) {
     if (!html) return "";
     return String(html).replace(/<style[^>]*>[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
+}
+
+function hasRealOptionContent(optHtml) {
+    if (!optHtml) return false;
+    return stripPlainText(optHtml).length > 0 || /<(img|svg|math|mjx-container)\b/i.test(String(optHtml));
+}
+
+function detectSmartSubjectName(secId, questionsList, rawLabel) {
+    const cleanRaw = String(rawLabel || "").trim();
+    if (
+        cleanRaw &&
+        !/^section\s*\d+$/i.test(cleanRaw) &&
+        !/^part\s*[a-z0-9]+$/i.test(cleanRaw) &&
+        !/^\d+$/.test(cleanRaw) &&
+        cleanRaw.toLowerCase() !== "general" &&
+        cleanRaw.toLowerCase() !== "uncategorized"
+    ) {
+        return cleanRaw;
+    }
+
+    const idStr = String(secId || "").trim();
+    let combinedText = "";
+    const sampleCount = Math.min((questionsList || []).length, 25);
+    for (let i = 0; i < sampleCount; i++) {
+        const q = questionsList[i];
+        combinedText += " " + stripPlainText(q.question || q.question_text || "") +
+                        " " + stripPlainText(q.option_1 || "") +
+                        " " + stripPlainText(q.option_2 || "") +
+                        " " + stripPlainText(q.option_3 || "") +
+                        " " + stripPlainText(q.option_4 || "");
+    }
+    const lower = combinedText.toLowerCase();
+    const devCount = (combinedText.match(/[\u0900-\u097F]/g) || []).length;
+    const latCount = (combinedText.match(/[a-zA-Z]/g) || []).length;
+
+    const engKw = ["synonym", "antonym", "idiom", "misspelt", "correctly spelt", "grammatical error", "passive voice", "active voice", "indirect speech", "one word substitution", "fill in the blank", "comprehension"];
+    let engHits = 0;
+    engKw.forEach(kw => { if (lower.includes(kw)) engHits += 2; });
+    if (devCount === 0 && latCount > 150) engHits += 6;
+    else if (devCount < latCount * 0.03 && latCount > 200) engHits += 4;
+    if (idStr === "212" || idStr === "207" || idStr === "210") engHits += 3;
+
+    const hiKw = ["विलोम", "पर्यायवाची", "मुहावरा", "मुहावरे", "वर्तनी", "वाक्यांश", "संधि", "समास", "तत्सम", "तद्भव", "उपसर्ग", "प्रत्यय", "गद्यांश", "रिक्त स्थान", "लोकोक्ति", "शुद्ध वाक्य"];
+    let hiHits = 0;
+    hiKw.forEach(kw => { if (combinedText.includes(kw)) hiHits += 2; });
+    if (idStr === "213") hiHits += 5;
+
+    if (engHits >= 5 && engHits > hiHits) return "English";
+    if (hiHits >= 4 && hiHits >= engHits) return "Hindi";
+
+    const rKw = ["जिस प्रकार", "उसी प्रकार", "श्रृंखला", "कूट भाषा", "दर्पण", "पासा", "कथन", "निष्कर्ष", "असंगत", "आकृति", "बैठे हैं", "रक्त संबंध", "coding", "syllogism", "mirror", "analogy"];
+    const mKw = ["प्रतिशत", "अनुपात", "समानुपाती", "औसत", "लाभ", "हानि", "ब्याज", "चक्रवृद्धि", "क्षेत्रफल", "आयतन", "त्रिभुज", "वृत्त", "चाल", "दूरी", "अंकित मूल्य", "क्रय मूल्य", "\\frac", "\\sqrt", "km/h"];
+    const gKw = ["संविधान", "अनुच्छेद", "राष्ट्रपति", "प्रधानमंत्री", "संसद", "पंचवर्षीय", "जनगणना", "नदी", "राष्ट्रीय उद्यान", "नृत्य", "पुरस्कार", "इतिहास", "मुगल", "हड़प्पा", "rbi", "संशोधन", "मौलिक अधिकार"];
+    const cKw = ["ms word", "ms excel", "ctrl +", "shortcut key", "कंप्यूटर", "मेमोरी", "सॉफ्टवेयर", "इंटरनेट", "ब्राउज़र", "cpu"];
+
+    let rScore = (idStr === "208" || idStr === "337") ? 5 : 0;
+    let mScore = (idStr === "209") ? 5 : 0;
+    let gScore = (idStr === "206") ? 5 : 0;
+    let cScore = (idStr === "211") ? 5 : 0;
+    rKw.forEach(kw => { if (lower.includes(kw)) rScore += 2; });
+    mKw.forEach(kw => { if (lower.includes(kw)) mScore += 2; });
+    gKw.forEach(kw => { if (lower.includes(kw)) gScore += 2; });
+    cKw.forEach(kw => { if (lower.includes(kw)) cScore += 2; });
+
+    if (RWA_KNOWN_SECTION_IDS[idStr] && Math.max(rScore, mScore, gScore, cScore) <= 5) return RWA_KNOWN_SECTION_IDS[idStr];
+    const mx = Math.max(rScore, mScore, gScore, cScore);
+    if (mx > 0) {
+        if (cScore === mx && cScore >= 6) return "Computer Knowledge";
+        if (rScore === mx) return "General Intelligence and Reasoning";
+        if (mScore === mx) return "Mathematics";
+        if (gScore === mx) return "General Awareness";
+    }
+    return RWA_KNOWN_SECTION_IDS[idStr] || `Section ${idStr}`;
 }
 
 function playSubtleBeep() {
@@ -297,9 +400,11 @@ window.saveAndExitForResume = function() {
 window.discardAndCloseTest = function() { clearPausedTestState(); window.closeTcsActionModal(); window.exitCbtTest(); };
 
 // =========================================================
-// MULTI-WORKER FAILOVER + READ-ONLY CLOUD VAULT + LOCAL IDB EDGE CACHE
-// (Zero Student Writes to Server Vault — Vault is populated ONLY
-//  by the 11PM-12AM Nightly Auto-Scanner or Admin Panel!)
+// DUAL-ENGINE LOADER:
+// 1. NEW RWA v1 (.bin / .json + apiSections)
+// 2. OLD LEGACY KEPT INTACT (terms.json + attempt.json via Multi-Worker)
+// 3. LOCKED TEST FETCH FROM MONGODB CLOUD VAULT + IDB FALLBACK
+// 4. AUTOMATIC VAULT BACKUP WHENEVER ANY TOKEN UNLOCKS A NEW/LOCKED TEST
 // =========================================================
 function getLoggedInUserAuthDetails() {
     let tokObj = (tcsState.testMeta && tcsState.testMeta.tokenObj) || (window.state && window.state.activeTokenObj) || (Array.isArray(window.USER_TOKENS) && window.USER_TOKENS[0]) || null;
@@ -309,14 +414,13 @@ function getLoggedInUserAuthDetails() {
 
     const token = (tokObj && tokObj.token) ? String(tokObj.token).replace(/^Bearer\s+/i, "").trim() : "";
     const userId = String((profileObj && (profileObj.userid || profileObj.id)) || (tokObj && tokObj.userId) || (typeof extractUidFromJwt === "function" ? extractUidFromJwt(token) : "") || "").trim();
-    const rawBaseUrl = (typeof API_BASE !== "undefined" && API_BASE) ? API_BASE : "https://rozgarapinew.teachx.in";
-    const normalizedBaseUrl = rawBaseUrl.endsWith("/") ? rawBaseUrl : `${rawBaseUrl}/`;
+    const legacyBase = "https://rozgarapinew.teachx.in/";
 
-    const cookieParts = [`base_url=${encodeURIComponent(normalizedBaseUrl)}`, `Authorization=${token}`, `User-ID=${userId}`];
+    const cookieParts = [`base_url=${encodeURIComponent(legacyBase)}`, `Authorization=${token}`, `User-ID=${userId}`];
     if (document.cookie && document.cookie.trim()) {
         document.cookie.split(";").forEach(pair => { const t = pair.trim(); if (t && !/^(base_url|Authorization|User-ID)=/i.test(t)) cookieParts.push(t); });
     }
-    return { token, userId, baseUrl: normalizedBaseUrl, cookieString: cookieParts.join("; ") };
+    return { token, userId, baseUrl: legacyBase, cookieString: cookieParts.join("; ") };
 }
 
 async function fetchTermsViaMultiWorker(targetUrl) {
@@ -331,7 +435,6 @@ async function fetchTermsViaMultiWorker(targetUrl) {
 
             const res = await fetch(workerUrl);
             if (res.status >= 500) {
-                // 2-min cooldown on 502/503 to prevent repeated 502 spam
                 _workerDownUntil[workerBase] = Date.now() + 120000;
                 continue;
             }
@@ -386,44 +489,180 @@ function saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exact
     }
 }
 
-async function fetchQuestionsAndSectionsForMeta(t) {
-    let exactTestMeta = null, pagePropsObj = null, loadedQuestions = [], externalSecMap = {}, orderedServerSections = [];
+// AUTO-BACKUP NEWLY UNLOCKED TESTS (FROM ANY TOKEN) TO MONGODB CLOUD VAULT
+function backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, exactTestMeta) {
+    if (!t || !t.id || t.isCustom || !Array.isArray(loadedQuestions) || loadedQuestions.length === 0) return;
+    if (typeof window.rwaSecureFetch !== "function") return;
 
-    // 1. Read Cloud Vault (read-only) & Live Terms in parallel (Vault rescues 502 & deleted upstream tests!)
-    const [vaultDoc, rawJsonData] = await Promise.all([
-        fetchTestFromCloudVault(t.id),
-        fetchRwaNextTermsData(t)
-    ]);
+    const tid = String(t.id).trim();
+    if (_backedUpVaultTestIds.has(tid)) return;
+    _backedUpVaultTestIds.add(tid);
 
-    if (rawJsonData && rawJsonData.pageProps) {
-        pagePropsObj = rawJsonData.pageProps;
-        exactTestMeta = pagePropsObj.test || {};
-        const rawSectionsArray =
-            (Array.isArray(pagePropsObj.testSections) && pagePropsObj.testSections) ||
-            (Array.isArray(pagePropsObj.test_sections) && pagePropsObj.test_sections) ||
-            (Array.isArray(exactTestMeta.testSections) && exactTestMeta.testSections) ||
-            (Array.isArray(exactTestMeta.test_sections) && exactTestMeta.test_sections) || [];
+    const apiBase = window.NEW_PRO_API_BASE || "https://pdfsownlaoder.onrender.com";
+    const seriesId = String(t.seriesId || t.test_series_id || (window.state && window.state.activeSeriesId) || "").trim();
+    const subjectId = String((window.state && window.state.activeTsSubId) || "-1").trim();
 
-        rawSectionsArray.forEach((sec, idx) => {
-            const sidPrimary = String(sec.section_id || sec.id || sec.subjectid || (idx + 1)).trim();
-            const sidSecondary = String(sec.id || sec.section_id || (idx + 1)).trim();
-            const secTitle = String(sec.section_title || sec.section_name || sec.title || sec.part_title || `Section ${sidPrimary}`).trim();
-            const secInfo = {
-                secId: sidPrimary, name: secTitle, partTitle: String(sec.part_title || "").trim(),
-                rawIsOptional: String(sec.is_optional || "0") === "1", fixedTiming: parseFloat(sec.fixed_timing || 0) || 0,
-                cutoffScore: parseFloat(sec.cutoff_score || 0) || 0, numberOfQuestions: parseInt(sec.numberOfQuestions || sec.no_of_questions || 0) || 0,
-                maximumMarks: parseFloat(sec.maximumMarks || sec.max_marks || 0) || 0, optGroup: sec.optional_group || "A", orderIndex: idx
-            };
-            orderedServerSections.push(secInfo); externalSecMap[sidPrimary] = secInfo; externalSecMap[sidSecondary] = secInfo;
-            if (Array.isArray(sec.questions) && sec.questions.length > 0) {
-                sec.questions.forEach(q => loadedQuestions.push({ ...q, section_id: sidPrimary, section_name: secTitle }));
+    // Strip private user token before backing up test metadata
+    const cleanMeta = { ...(exactTestMeta || t) };
+    delete cleanMeta.tokenObj;
+
+    const payload = {
+        test_id: tid,
+        series_id: seriesId,
+        series_title: (window.state && window.state.activeSeriesTitle) || "",
+        subject_id: subjectId,
+        subject_name: (window.state && window.state.activeTsSubName) || "",
+        title: cleanMeta.title || t.title || `Test #${tid}`,
+        questions_count: loadedQuestions.length,
+        marks: cleanMeta.marks || t.marks || "",
+        time: cleanMeta.time || t.time || "",
+        terms_meta: cleanMeta,
+        sections: orderedServerSections || [],
+        questions: loadedQuestions,
+        unlocked_by: (t.tokenObj && t.tokenObj.isAdmin) ? "cloud_server_token" : "student_token",
+        source: "auto_unlock_vault_backup"
+    };
+
+    window.rwaSecureFetch(`${apiBase}/api/vault/test`, {
+        method: "POST",
+        body: payload,
+        keepalive: true
+    }).then(res => {
+        if (!res.ok) {
+            // Fallback endpoint name in case backend uses /api/vault/save_test
+            window.rwaSecureFetch(`${apiBase}/api/vault/save_test`, {
+                method: "POST",
+                body: payload,
+                keepalive: true
+            }).catch(() => {});
+        }
+    }).catch(() => {});
+}
+
+async function fetchQuestionsUrlWithFallbacks(rawUrl) {
+    if (!rawUrl) return [];
+    const decrypted = (typeof decryptAppX === "function" && !String(rawUrl).startsWith("http"))
+        ? (decryptAppX(rawUrl) || rawUrl)
+        : rawUrl;
+    const cleanUrl = String(decrypted || "").replace(/\\\//g, "/").trim();
+    if (!cleanUrl) return [];
+
+    const parseQPayload = (json) => {
+        if (Array.isArray(json)) return json;
+        if (json && Array.isArray(json.data)) return json.data;
+        if (json && Array.isArray(json.questions)) return json.questions;
+        return [];
+    };
+
+    const rawProxy = window.WORKER_RAW_PROXY || RWA_V1_RAW_PROXY;
+    const tryUrls = cleanUrl.includes("rojgarwithankit.co.in")
+        ? [rawProxy + encodeURIComponent(cleanUrl), cleanUrl, "https://proplayer.allswbatch22.workers.dev/proxy?url=" + encodeURIComponent(cleanUrl)]
+        : [cleanUrl, rawProxy + encodeURIComponent(cleanUrl), "https://proplayer.allswbatch22.workers.dev/proxy?url=" + encodeURIComponent(cleanUrl)];
+
+    for (const u of tryUrls) {
+        try {
+            const r = await fetch(u);
+            if (r.ok) {
+                const arr = parseQPayload(await r.json());
+                if (arr.length > 0) return arr;
             }
+        } catch {}
+    }
+    return [];
+}
+
+async function fetchQuestionsAndSectionsForMeta(t) {
+    let exactTestMeta = { ...t }, pagePropsObj = null, loadedQuestions = [], externalSecMap = {}, orderedServerSections = [];
+
+    // 1. NEW RWA v1 Server API Sections (Exact Order, Optional & Fixed Sectional Timing)
+    if (Array.isArray(t.apiSections) && t.apiSections.length > 0) {
+        t.apiSections.forEach((sec, idx) => {
+            const sidPrimary = String(sec.cmsSectionId || sec.id || (idx + 1)).trim();
+            const sidSecondary = String(sec.id || sec.cmsSectionId || (idx + 1)).trim();
+            const secTitle = String(sec.title || sec.name || `Section ${sidPrimary}`).trim();
+            const secInfo = {
+                secId: sidPrimary,
+                name: secTitle,
+                partTitle: "",
+                rawIsOptional: Boolean(sec.optional || sec.is_optional),
+                fixedTiming: sec.fixedTiming ? (Number(sec.durationMinutes) || 0) : 0,
+                cutoffScore: 0,
+                numberOfQuestions: Number(sec.questionCount || 0) || 0,
+                maximumMarks: Number(sec.maxMarks || 0) || 0,
+                optGroup: sec.optionalGroup || "A",
+                orderIndex: idx
+            };
+            orderedServerSections.push(secInfo);
+            externalSecMap[sidPrimary] = secInfo;
+            externalSecMap[sidSecondary] = secInfo;
         });
     }
 
-    // If live terms failed (e.g. Cloudflare 502) but Cloud Vault has sections/terms_meta -> use Vault's terms!
+    // 2. Run New v1 Questions URL fetch + MongoDB Cloud Vault read in parallel
+    const v1QuestionUrl = t.test_questions_url || t.questions_url || "";
+    const [v1LiveQs, vaultDoc] = await Promise.all([
+        v1QuestionUrl ? fetchQuestionsUrlWithFallbacks(v1QuestionUrl) : Promise.resolve([]),
+        fetchTestFromCloudVault(t.id)
+    ]);
+
+    loadedQuestions = Array.isArray(v1LiveQs) ? v1LiveQs : [];
+    let loadedFromLiveServer = loadedQuestions.length > 0;
+
+    // 3. OLD LEGACY FALLBACK KEPT INTACT (terms.json & attempt.json via Multi-Worker)
+    // Runs if v1 questions were locked/empty OR if v1 had no section metadata
+    if (loadedQuestions.length === 0 || orderedServerSections.length === 0) {
+        const rawJsonData = await fetchRwaNextTermsData(t);
+        if (rawJsonData && rawJsonData.pageProps) {
+            pagePropsObj = rawJsonData.pageProps;
+            const legacyMeta = pagePropsObj.test || {};
+            exactTestMeta = { ...legacyMeta, ...exactTestMeta };
+
+            const rawSectionsArray =
+                (Array.isArray(pagePropsObj.testSections) && pagePropsObj.testSections) ||
+                (Array.isArray(pagePropsObj.test_sections) && pagePropsObj.test_sections) ||
+                (Array.isArray(legacyMeta.testSections) && legacyMeta.testSections) ||
+                (Array.isArray(legacyMeta.test_sections) && legacyMeta.test_sections) || [];
+
+            if (orderedServerSections.length === 0 && rawSectionsArray.length > 0) {
+                rawSectionsArray.forEach((sec, idx) => {
+                    const sidPrimary = String(sec.section_id || sec.id || sec.subjectid || (idx + 1)).trim();
+                    const sidSecondary = String(sec.id || sec.section_id || (idx + 1)).trim();
+                    const secTitle = String(sec.section_title || sec.section_name || sec.title || sec.part_title || `Section ${sidPrimary}`).trim();
+                    const secInfo = {
+                        secId: sidPrimary,
+                        name: secTitle,
+                        partTitle: String(sec.part_title || "").trim(),
+                        rawIsOptional: String(sec.is_optional || "0") === "1",
+                        fixedTiming: parseFloat(sec.fixed_timing || 0) || 0,
+                        cutoffScore: parseFloat(sec.cutoff_score || 0) || 0,
+                        numberOfQuestions: parseInt(sec.numberOfQuestions || sec.no_of_questions || 0) || 0,
+                        maximumMarks: parseFloat(sec.maximumMarks || sec.max_marks || 0) || 0,
+                        optGroup: sec.optional_group || "A",
+                        orderIndex: idx
+                    };
+                    orderedServerSections.push(secInfo);
+                    externalSecMap[sidPrimary] = secInfo;
+                    externalSecMap[sidSecondary] = secInfo;
+                    if (loadedQuestions.length === 0 && Array.isArray(sec.questions) && sec.questions.length > 0) {
+                        sec.questions.forEach(q => loadedQuestions.push({ ...q, section_id: sidPrimary, section_name: secTitle }));
+                    }
+                });
+            }
+
+            if (loadedQuestions.length === 0) {
+                const legacyQField = legacyMeta.test_questions_url || legacyMeta.test_questions_url_2 || "";
+                if (legacyQField) {
+                    loadedQuestions = await fetchQuestionsUrlWithFallbacks(legacyQField);
+                }
+            }
+            if (loadedQuestions.length > 0) loadedFromLiveServer = true;
+        }
+    }
+
+    // 4. Fill missing section metadata from MongoDB Vault if needed
+    const vaultHasQuestions = Boolean(vaultDoc && Array.isArray(vaultDoc.questions) && vaultDoc.questions.length > 0);
     if (orderedServerSections.length === 0 && vaultDoc && Array.isArray(vaultDoc.sections) && vaultDoc.sections.length > 0) {
-        exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...(exactTestMeta || {}) };
+        exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...exactTestMeta };
         vaultDoc.sections.forEach((sec, idx) => {
             const sid = String(sec.secId || sec.section_id || (idx + 1));
             const secInfo = { ...sec, secId: sid, orderIndex: typeof sec.orderIndex === "number" ? sec.orderIndex : idx };
@@ -432,38 +671,41 @@ async function fetchQuestionsAndSectionsForMeta(t) {
         });
     }
 
-    const rawQField = (exactTestMeta && (exactTestMeta.test_questions_url || exactTestMeta.test_questions_url_2)) || t.test_questions_url || t.questions_url || "";
-    const qUrlToFetch = (typeof decryptAppX === "function" && rawQField && !String(rawQField).startsWith("http")) ? (decryptAppX(rawQField) || rawQField) : String(rawQField).replace(/\\\//g, "/").trim();
-
-    if (loadedQuestions.length === 0 && qUrlToFetch) {
-        let qJson = null;
-        try { const r = await fetch(qUrlToFetch); if (r.ok) qJson = await r.json(); } catch {}
-        if (!qJson && window.WORKER_RAW_PROXY) { try { const r = await fetch(window.WORKER_RAW_PROXY + encodeURIComponent(qUrlToFetch)); if (r.ok) qJson = await r.json(); } catch {} }
-        if (qJson) loadedQuestions = Array.isArray(qJson) ? qJson : (qJson.data || qJson.questions || []);
-    }
-
-    // Cache locally in Device IndexedDB for instant offline reload (zero server POSTs!)
+    // 5. Save locally + Auto-Backup newly unlocked live tests to MongoDB Cloud Vault
     if (loadedQuestions.length > 0) {
         saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exactTestMeta);
-    } else if (vaultDoc && Array.isArray(vaultDoc.questions) && vaultDoc.questions.length > 0) {
-        // Live upstream deleted or unreachable -> Serve seamlessly from Cloud Content Vault!
+        if (loadedFromLiveServer && !vaultHasQuestions) {
+            backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, exactTestMeta);
+        }
+    } else if (vaultHasQuestions) {
+        // Test was LOCKED on live server / all tokens -> Serve seamlessly from MongoDB Cloud Vault!
         loadedQuestions = vaultDoc.questions;
-        exactTestMeta = exactTestMeta || vaultDoc.terms_meta || {};
+        exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...exactTestMeta };
         saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exactTestMeta);
-        if (typeof window.tsToast === "function") window.tsToast("☁️ Loaded smoothly from Cloud Vault!", "info");
+        if (typeof window.tsToast === "function") window.tsToast("☁️ MongoDB Vault se Test unlock hokar load hua!", "success");
     } else if (typeof window.rwaIdbGet === "function") {
         // Final fallback: Device IndexedDB Edge Cache
         const localDoc = await window.rwaIdbGet(`vault_local_test_${t.id}`);
         if (localDoc && Array.isArray(localDoc.questions) && localDoc.questions.length > 0) {
             loadedQuestions = localDoc.questions;
-            exactTestMeta = exactTestMeta || localDoc.terms_meta || {};
+            exactTestMeta = { ...(localDoc.terms_meta || {}), ...exactTestMeta };
             (localDoc.sections || []).forEach((s, i) => {
                 const sid = String(s.secId || (i + 1));
-                orderedServerSections.push(s); externalSecMap[sid] = s;
+                orderedServerSections.push(s);
+                externalSecMap[sid] = s;
             });
             if (typeof window.tsToast === "function") window.tsToast("💾 Loaded from Device Offline Cache!", "info");
         }
     }
+
+    // 6. Preserve exact Positive & Zero Negative Marks from v1 API
+    const defPos = parseMarksSafe(exactTestMeta.positive_marks, 2);
+    const defNeg = parseMarksSafe(exactTestMeta.negative_marks, 0);
+    loadedQuestions = loadedQuestions.map(q => ({
+        ...q,
+        positive_marks: parseMarksSafe(q.positive_marks, defPos),
+        negative_marks: parseMarksSafe(q.negative_marks, defNeg)
+    }));
 
     return { loadedQuestions, externalSecMap, orderedServerSections, exactTestMeta, pagePropsObj };
 }
@@ -507,7 +749,7 @@ window.launchTcsCbtEngine = async function(tKey) {
     tcsState.rawAllQuestions = loadedQuestions || []; tcsState.pagePropsMeta = pagePropsObj || null;
 
     if (!tcsState.rawAllQuestions.length) {
-        document.getElementById("subjects-selection-container").innerHTML = `<div style="text-align:center; padding:18px; font-weight:700; color:#e53935;">⚠️ Test data load nahi ho paya. Kripya dobara try karein.</div>`;
+        document.getElementById("subjects-selection-container").innerHTML = `<div style="text-align:center; padding:18px; font-weight:700; color:#e53935;">🔒 Yeh test abhi locked hai aur MongoDB Vault mein backup nahi mila. Kripya doosra test try karein.</div>`;
         if (typeof window.tsLogError === "function") window.tsLogError("TestLoadFail", `Empty questions for Test #${t.id}`);
         if (startBtn) { startBtn.disabled = false; startBtn.textContent = "Retry"; startBtn.onclick = () => window.launchTcsCbtEngine(tKey); }
         return;
@@ -546,10 +788,11 @@ function prepareAllSectionsAndRenderStart(externalSecMap = {}, orderedServerSect
     groupMap.forEach((secObj, secId) => {
         if (!secObj.questions.length) return;
         const ext = secObj.secMeta || externalSecMap[secId] || {};
-        let secMarks = 0; secObj.questions.forEach(q => { secMarks += parseFloat(q.positive_marks || 0) || 0; });
+        let secMarks = 0; secObj.questions.forEach(q => { secMarks += parseMarksSafe(q.positive_marks, 0); });
         const rawIsOpt = Boolean(ext.rawIsOptional) || secObj.questions.some(q => String(q.is_optional || q.optional || "0") === "1");
+        const smartName = detectSmartSubjectName(secId, secObj.questions, secObj.name);
         parsedSections.push({
-            secId, name: secObj.name, questions: secObj.questions, rawIsOptional: rawIsOpt, isOptional: false,
+            secId, name: smartName, questions: secObj.questions, rawIsOptional: rawIsOpt, isOptional: false,
             fixedTiming: parseFloat(ext.fixedTiming || 0) || 0, numberOfQuestions: ext.numberOfQuestions || secObj.questions.length,
             maximumMarks: ext.maximumMarks || secMarks || 0, cutoffScore: ext.cutoffScore || 0, optGroup: ext.optGroup || "A",
             orderIndex: typeof ext.orderIndex === "number" ? ext.orderIndex : orderCounter++
@@ -597,7 +840,10 @@ function renderStartScreenUI() {
     const fixedSecs = tcsState.allParsedSections.filter(s => !s.isOptional), optionalSecs = tcsState.allParsedSections.filter(s => s.isOptional);
 
     let html = `<div class="tcs-sec-heading">Subjects in this Test</div>`;
-    fixedSecs.forEach(sec => { html += `<div class="tcs-sub-row fixed-sub"><div class="tcs-sub-left"><span class="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs flex items-center justify-center font-black">✓</span><span>${sec.name}</span></div><span class="tcs-sub-pill">${sec.questions.length} Qs</span></div>`; });
+    fixedSecs.forEach(sec => {
+        const durTag = sec.fixedTiming > 0 ? ` • ${sec.fixedTiming}m` : "";
+        html += `<div class="tcs-sub-row fixed-sub"><div class="tcs-sub-left"><span class="w-5 h-5 rounded-full bg-emerald-600 text-white text-xs flex items-center justify-center font-black">✓</span><span>${sec.name}</span></div><span class="tcs-sub-pill">${sec.questions.length} Qs${durTag}</span></div>`;
+    });
     if (optionalSecs.length > 0) {
         const chosenSecId = tcsState.selectedOptionalByGroup["A"];
         html += `<div class="tcs-opt-heading">Select Any One Optional Subject</div><div class="grid grid-cols-2 gap-2.5">`;
@@ -610,19 +856,23 @@ function renderStartScreenUI() {
     container.innerHTML = html;
 
     const activeSecs = getActiveChosenSections();
+    const defPos = parseMarksSafe(t.positive_marks, 2);
+    const defNeg = parseMarksSafe(t.negative_marks, 0);
     let totalActiveQs = 0, qMarks = 0, sMarks = 0, sPos = null, sNeg = null;
     activeSecs.forEach(sec => {
         totalActiveQs += sec.questions.length; sMarks += parseFloat(sec.maximumMarks || 0);
         sec.questions.forEach(q => {
-            const p = parseFloat(q.positive_marks), n = parseFloat(q.negative_marks);
-            if (!isNaN(p)) { qMarks += p; if (sPos === null) sPos = p; }
-            if (!isNaN(n) && sNeg === null) sNeg = n;
+            const p = parseMarksSafe(q.positive_marks, defPos);
+            const n = parseMarksSafe(q.negative_marks, defNeg);
+            qMarks += p;
+            if (sPos === null) sPos = p;
+            if (sNeg === null) sNeg = n;
         });
     });
 
     const finalMaxMarks = qMarks > 0 ? qMarks : ((!isNaN(parseFloat(t.marks)) && parseFloat(t.marks) > 0) ? parseFloat(t.marks) : sMarks);
     const rawTimeStr = String(t.time || "").trim(), hasPlus = rawTimeStr.includes("+"), hasFixed = activeSecs.some(s => parseFloat(s.fixedTiming || 0) > 0);
-    let totalMins = hasPlus ? rawTimeStr.split("+").reduce((a, v) => a + (parseInt(v.trim()) || 0), 0) : (hasFixed ? activeSecs.reduce((a, s) => a + (parseFloat(s.fixedTiming) || 0), 0) : (parseInt(rawTimeStr) || 0));
+    let totalMins = hasPlus ? rawTimeStr.split("+").reduce((a, v) => a + (parseInt(v.trim()) || 0), 0) : (hasFixed ? activeSecs.reduce((a, s) => a + (parseFloat(s.fixedTiming) || 0), 0) : (parseInt(rawTimeStr) || 60));
     const timingMode = (hasPlus || hasFixed) ? "Sectional Timing" : "Overall Timing";
     const fmt = (n) => Number.isInteger(n) ? String(n) : String(parseFloat(n.toFixed(2)));
 
@@ -635,7 +885,7 @@ function renderStartScreenUI() {
                 <div>• Total Questions: <strong class="text-slate-950">${totalActiveQs}</strong></div>
                 <div>• Total Time: <strong class="text-slate-950">${totalMins} mins</strong></div>
                 <div>• Max Marks: <strong class="text-slate-950">${fmt(finalMaxMarks)}</strong></div>
-                <div>• Marking: <strong class="text-slate-950">${sPos !== null ? `+${fmt(sPos)}` : "+2"} / ${sNeg !== null ? `-${fmt(sNeg)}` : "-0.5"}</strong></div>
+                <div>• Marking: <strong class="text-slate-950">+${fmt(sPos !== null ? sPos : defPos)} / -${fmt(sNeg !== null ? sNeg : defNeg)}</strong></div>
             </div>
             <div class="mt-2 pt-2 border-t border-slate-200 flex justify-between text-xs font-bold"><span>Timing Mode:</span><span style="color:${timingMode === "Sectional Timing" ? "#e65100" : "#1e3a8a"};font-weight:900;">${timingMode}</span></div>`;
     }
@@ -795,7 +1045,6 @@ function startTcsTimer() {
         const qt = document.getElementById("tcs-q-time"); if (qt) qt.textContent = formatMMSS(tcsState.responses[idx].timeSpent);
         if (++_tcsAutoSaveCounter % 15 === 0) savePausedTestState();
 
-        // Last 5-Minute Warning Beep (Strict Exam Mode)
         if (tcsState.strictMode && !tcsState.fiveMinWarned && tcsState.secondsLeft === 300) {
             tcsState.fiveMinWarned = true;
             playSubtleBeep();
@@ -810,6 +1059,7 @@ function startTcsTimer() {
         if (tcsState.isSectionalTiming) tcsState.sectionSecondsLeft[tcsState.activeSectionIndex] = tcsState.secondsLeft;
         const te = document.getElementById("tcs-timer-display"); if (te) te.textContent = formatHHMMSS(tcsState.secondsLeft);
     }, 1000);
+    window.tcsTimerInterval = tcsState.timerInterval;
 }
 
 function renderTcsTabs() {
@@ -843,7 +1093,11 @@ function loadQuestion(globalIdx) {
     const fs = document.getElementById("tcs-footer-sec-info"); if (fs && sec) fs.textContent = sec.name;
     document.getElementById("tcs-q-num").textContent = globalIdx + 1;
     document.getElementById("tcs-q-time").textContent = formatMMSS(tcsState.responses[globalIdx].timeSpent || 0);
-    const posNum = parseFloat(q.positive_marks ?? 2), negNum = parseFloat(q.negative_marks ?? 0.5);
+
+    const defPos = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.positive_marks, 2);
+    const defNeg = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.negative_marks, 0);
+    const posNum = parseMarksSafe(q.positive_marks, defPos);
+    const negNum = parseMarksSafe(q.negative_marks, defNeg);
     document.getElementById("tcs-live-pos").textContent = `+${Number.isInteger(posNum) ? posNum : posNum.toFixed(2)}`;
     document.getElementById("tcs-live-neg").textContent = `-${Number.isInteger(negNum) ? negNum : negNum}`;
 
@@ -860,7 +1114,13 @@ function loadQuestion(globalIdx) {
 
     const optBox = document.getElementById("tcs-options-container"), chosen = (tcsState.responses[globalIdx] || {}).chosenOption;
     const getOpt = (i) => (tcsState.lang === "hi" && (q[`option_${i}_hi`] || q[`option_${i}_hindi`] || q[`opt${i}_hi`])) ? (q[`option_${i}_hi`] || q[`option_${i}_hindi`] || q[`opt${i}_hi`]) : (q[`option_${i}`] || q[`opt${i}`] || "");
-    const opts = [{ id: "1", text: getOpt(1) }, { id: "2", text: getOpt(2) }, { id: "3", text: getOpt(3) }, { id: "4", text: getOpt(4) }, getOpt(5) ? { id: "5", text: getOpt(5) } : null].filter(o => o && o.text !== "");
+    const opts = [
+        { id: "1", text: getOpt(1) },
+        { id: "2", text: getOpt(2) },
+        { id: "3", text: getOpt(3) },
+        { id: "4", text: getOpt(4) },
+        hasRealOptionContent(getOpt(5)) ? { id: "5", text: getOpt(5) } : null
+    ].filter(o => o && hasRealOptionContent(o.text));
     optBox.innerHTML = opts.map((o, i) => `<div class="${String(chosen) === String(o.id) ? "tcs-option selected" : "tcs-option"}" data-optid="${o.id}" onclick="selectTcsOption('${o.id}')"><span class="tcs-opt-letter">${["A", "B", "C", "D", "E"][i] || o.id}.</span><div style="flex:1;word-break:break-word;">${cleanQuestionHtml(o.text, true)}</div></div>`).join("");
     applyTcsFontSize();
     if (window.MathJax && MathJax.typesetPromise) MathJax.typesetPromise([qTxtBox, optBox]).catch(() => {});
@@ -875,7 +1135,7 @@ window.selectTcsOption = function(optId) {
 window.toggleCurrentQuestionBookmark = function() {
     const q = tcsState.questions[tcsState.currentQIdx]; if (!q) return;
     const qKey = `test_${(tcsState.testMeta && tcsState.testMeta.id) || tcsState.activeTestKey}_q_${q.id || tcsState.currentQIdx}`;
-    const optsArr = [q.option_1 || q.opt1, q.option_2 || q.opt2, q.option_3 || q.opt3, q.option_4 || q.opt4, q.option_5 || q.opt5].filter(Boolean).map(o => cleanQuestionHtml(o, true));
+    const optsArr = [q.option_1 || q.opt1, q.option_2 || q.opt2, q.option_3 || q.opt3, q.option_4 || q.opt4, hasRealOptionContent(q.option_5 || q.opt5) ? (q.option_5 || q.opt5) : null].filter(Boolean).map(o => cleanQuestionHtml(o, true));
     const expText = (tcsState.lang === "hi" && (q.explanation_hi || q.solution_hi)) ? (q.explanation_hi || q.solution_hi) : (q.solution_text || q.explanation || q.solution || "");
     const saved = window.toggleBookmarkItem({ qKey, testTitle: tcsState.testMeta.title || "", subject: q._sectionName || "", qNumber: tcsState.currentQIdx + 1, question: cleanQuestionHtml(q.question || q.question_text || "", false), options: optsArr, answer: String(q.answer || q.correct_option || "1"), solution: cleanQuestionHtml(expText, false) });
     const bmBtn = document.getElementById("tcs-bookmark-btn");
@@ -885,7 +1145,7 @@ window.toggleCurrentQuestionBookmark = function() {
 window.toggleSolutionQuestionBookmark = function() {
     const q = tcsState.questions[tcsState.activeFullSolIdx]; if (!q) return;
     const qKey = `test_${(tcsState.testMeta && tcsState.testMeta.id) || tcsState.activeTestKey}_q_${q.id || tcsState.activeFullSolIdx}`;
-    const optsArr = [q.option_1 || q.opt1, q.option_2 || q.opt2, q.option_3 || q.opt3, q.option_4 || q.opt4, q.option_5 || q.opt5].filter(Boolean).map(o => cleanQuestionHtml(o, true));
+    const optsArr = [q.option_1 || q.opt1, q.option_2 || q.opt2, q.option_3 || q.opt3, q.option_4 || q.opt4, hasRealOptionContent(q.option_5 || q.opt5) ? (q.option_5 || q.opt5) : null].filter(Boolean).map(o => cleanQuestionHtml(o, true));
     const expText = (tcsState.lang === "hi" && (q.explanation_hi || q.solution_hi)) ? (q.explanation_hi || q.solution_hi) : (q.solution_text || q.explanation || q.solution || "");
     const saved = window.toggleBookmarkItem({ qKey, testTitle: tcsState.testMeta.title || "", subject: q._sectionName || "", qNumber: tcsState.activeFullSolIdx + 1, question: cleanQuestionHtml(q.question || q.question_text || "", false), options: optsArr, answer: String(q.answer || q.correct_option || "1"), solution: cleanQuestionHtml(expText, false) });
     const bmBtn = document.getElementById("fs-bookmark-btn");
@@ -1046,6 +1306,7 @@ window.createAndShareFriendChallenge = async function() {
 
 window.submitTest = function(isRestoringSaved = false, fallbackSavedStats = null) {
     if (tcsState.timerInterval) clearInterval(tcsState.timerInterval);
+    window.tcsTimerInterval = null;
     if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
     tcsState.isSubmitted = true;
     if (!isRestoringSaved) clearPausedTestState();
@@ -1053,12 +1314,16 @@ window.submitTest = function(isRestoringSaved = false, fallbackSavedStats = null
     ["start-screen", "submit-screen", "live-test-screen", "solutions-screen", "full-sol-screen"].forEach(id => document.getElementById(id)?.classList.add("tcs-hidden"));
     document.getElementById("analysis-screen").classList.remove("tcs-hidden");
 
+    const defPos = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.positive_marks, 2);
+    const defNeg = parseMarksSafe(tcsState.testMeta && tcsState.testMeta.negative_marks, 0);
+
     let correct = 0, incorrect = 0, unattempted = 0, score = 0, timeCorr = 0, timeInc = 0, timeUna = 0, maxMarks = 0;
     const hasResponses = tcsState.responses && Object.keys(tcsState.responses).length > 0;
     const wrongForMistakes = [], timeTraps = [], fastGuesses = [];
 
     tcsState.questions.forEach((q, i) => {
-        const pos = parseFloat(q.positive_marks ?? 2), neg = parseFloat(q.negative_marks ?? 0.5);
+        const pos = parseMarksSafe(q.positive_marks, defPos);
+        const neg = parseMarksSafe(q.negative_marks, defNeg);
         maxMarks += pos;
         const r = tcsState.responses[i] || {}, spent = r.timeSpent || 0, correctAns = String(q.answer || q.correct_option || "1").trim();
         if (!r.chosenOption) { unattempted++; timeUna += spent; }
@@ -1094,7 +1359,7 @@ window.submitTest = function(isRestoringSaved = false, fallbackSavedStats = null
         let sCorr = 0, sInc = 0, sUna = 0, sScore = 0, stCorr = 0, stInc = 0, stUna = 0;
         sec.questions.forEach(sq => {
             const r = tcsState.responses[sq.originalIndex] || {}, ans = String(sq.answer || sq.correct_option || "1").trim();
-            const pos = parseFloat(sq.positive_marks ?? 2), neg = parseFloat(sq.negative_marks ?? 0.5), sp = r.timeSpent || 0;
+            const pos = parseMarksSafe(sq.positive_marks, defPos), neg = parseMarksSafe(sq.negative_marks, defNeg), sp = r.timeSpent || 0;
             if (!r.chosenOption) { sUna++; stUna += sp; }
             else if (String(r.chosenOption) === ans) { sCorr++; sScore += pos; stCorr += sp; }
             else { sInc++; sScore -= neg; stInc += sp; }
@@ -1139,7 +1404,6 @@ window.submitTest = function(isRestoringSaved = false, fallbackSavedStats = null
     document.getElementById("res-rank").textContent = "Syncing...";
     document.getElementById("res-perc").textContent = "--";
 
-    // Render Section Spline Waveform + 4-Colour Heatmap + Cut-Off Predictor
     if (typeof window.renderSplineWaveformSvg === "function") {
         const wavePts = secStatsPayload.map(s => ({
             label: s.name.split(" ")[0],
@@ -1151,7 +1415,6 @@ window.submitTest = function(isRestoringSaved = false, fallbackSavedStats = null
     render4ColorTimeHeatmap();
     renderCategoryCutoffPredictor(score, maxMarks);
 
-    // 1-v-1 Friend Challenge Head-to-Head Result Comparison
     const chBanner = document.getElementById("tcsChallengeResultBanner");
     if (chBanner) {
         const ch = window.ACTIVE_CHALLENGE;
@@ -1273,7 +1536,6 @@ async function syncScoreAndLoadLeaderboard(attemptPayload, isRestoringSaved, sco
         }
     } catch {}
 
-    // Offline-Safe Queue Fallback (Zero Data Loss!)
     if (!isRestoringSaved && typeof window.tsEnqueueOfflineSubmit === "function") {
         window.tsEnqueueOfflineSubmit(attemptPayload);
         if (typeof window.tsToast === "function") window.tsToast("💾 Offline Saved! Net aate hi Leaderboard par auto-sync ho jayega.", "info");
@@ -1399,6 +1661,7 @@ window.reAttemptCbtTest = window.reAttemptTcsTest;
 
 window.exitCbtTest = function() {
     if (tcsState.timerInterval) clearInterval(tcsState.timerInterval);
+    window.tcsTimerInterval = null;
     if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
     ["start-screen", "submit-screen", "live-test-screen", "solutions-screen", "full-sol-screen", "analysis-screen"].forEach(id => document.getElementById(id)?.classList.add("tcs-hidden"));
     if (typeof window.showSlide === "function") window.showSlide("slideExplorer");
@@ -1445,7 +1708,14 @@ function renderFullSolutionContent(idx) {
     document.getElementById("fs-q-txt").innerHTML = cleanQuestionHtml((tcsState.lang === "hi" && (q.question_hi || q.question_hindi)) ? (q.question_hi || q.question_hindi) : (q.question || q.question_text || ""), false);
 
     const optBox = document.getElementById("fs-options-container");
-    const opts = [{ id: "1", text: q.option_1 || q.opt1 }, { id: "2", text: q.option_2 || q.opt2 }, { id: "3", text: q.option_3 || q.opt3 }, { id: "4", text: q.option_4 || q.opt4 }, q.option_5 ? { id: "5", text: q.option_5 } : null].filter(Boolean);
+    const opts = [
+        { id: "1", text: q.option_1 || q.opt1 },
+        { id: "2", text: q.option_2 || q.opt2 },
+        { id: "3", text: q.option_3 || q.opt3 },
+        { id: "4", text: q.option_4 || q.opt4 },
+        hasRealOptionContent(q.option_5 || q.opt5) ? { id: "5", text: q.option_5 || q.opt5 } : null
+    ].filter(o => o && hasRealOptionContent(o.text));
+
     optBox.innerHTML = opts.map((opt, oIdx) => {
         const isCorrectOpt = String(opt.id) === correctAns, isUserChosen = r.chosenOption && String(r.chosenOption) === String(opt.id);
         return `<div class="${isCorrectOpt ? "fs-opt correct" : (isUserChosen ? "fs-opt wrong" : "fs-opt")}"><div style="display:flex;align-items:center;gap:10px;"><strong style="color:#1e293b;">${["A", "B", "C", "D", "E"][oIdx] || opt.id}.</strong><div>${cleanQuestionHtml(opt.text || "", true)}</div></div>${isCorrectOpt ? `<span class="fs-opt-perc">✓ Correct</span>` : ""}${isUserChosen && !isCorrectOpt ? `<span style="font-size:11px;font-weight:800;color:#dc2626;background:#fee2e2;padding:3px 8px;border-radius:99px;">✕ Your Ans</span>` : ""}</div>`;
