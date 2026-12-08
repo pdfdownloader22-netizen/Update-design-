@@ -1279,7 +1279,7 @@ window.sendLoginOtp = async function(isResend = false) {
     if (sendBtn) { sendBtn.disabled = true; sendBtn.innerHTML = `<span>🔄 OTP भेजा जा रहा है...</span>`; }
     showLoginStatus(`🔄 +91 ${cleanPhone} पर OTP भेजा जा रहा है...`, "info");
 
-    const result = await requestOtpFromRwaServer(cleanPhone);
+    const result = await requestOtpFromRwaServer(cleanPhone, isResend);
     if (sendBtn) {
         sendBtn.disabled = false;
         sendBtn.innerHTML = `<svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg><span>OTP भेजें</span>`;
