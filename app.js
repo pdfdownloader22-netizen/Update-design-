@@ -444,18 +444,99 @@ function checkAndHandleExpiredToken(verifyWithServer = false) {
     if (verifyWithServer) {
         const uid = window.USER_TOKENS[0].userId || extractUidFromJwt(tok);
         fetchRawJSONWithToken(`/get/get_user_dt?userid=${encodeURIComponent(uid)}`, window.USER_TOKENS[0])
-            .then(json => {
-                if (json && (Number(json.status) === 401 || Number(json.status) === 403 || /token|expired|unauthoriz|invalid/i.test(String(json.message || "")))) {
-                    window.performCleanLocalLogout(true, "Server rejected expired token");
-                    window.showRwaPopup({
-                        title: "Session Expired",
-                        message: "RWA server ne aapka purana session expire kar diya hai. Kripya dobara OTP login karein.",
-                        type: "warn", icon: "🔑", btnText: "Login Again"
-                    });
-                    openLoginModal("⚠️ सेशन समाप्त हो गया है। कृपया दोबारा OTP लॉगिन करें।");
-                }
-            })
-            .catch(() => {});
+window.performCleanLocalLogout = function(notifyBackend = true, logoutReason = "User logged out from Paid Test Series") {
+    const activeTok = (window.USER_TOKENS && window.USER_TOKENS[0]) || null;
+    const uidForLogout = (activeTok && activeTok.userId) || "";
+
+    if (activeTok && activeTok.token) {
+        workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/logout`, {
+            method: "POST",
+            headers: buildNewApiHeaders(activeTok, true, true),
+            body: "{}"
+        }).catch(() => {});
+    }
+
+    if (notifyBackend && uidForLogout && typeof window.rwaSecureFetch === "function") {
+        window.rwaSecureFetch(`${NEW_BOT_API_BASE}/api/logout`, {
+            method: "POST",
+            body: { user_id: uidForLogout, reason: logoutReason },
+            keepalive: true
+        }).catch(() => {});
+    }
+
+    clearStoredRwaCookies();
+    [
+        "rwa_user_tokens_v2",
+        "rwa_user_profile_v2",
+        "rwa_attempted_tests_v1",
+        "rwa_bookmarked_questions_v1",
+        "rwa_paused_tests_v1",
+        "rwa_paid_ts_pro_v1",
+        "rwa_session_id_v1",
+        "rwa_user_vip_badge"
+    ].forEach(k => localStorage.removeItem(k));
+    sessionStorage.removeItem("rwa_silent_synced_uid");
+
+    idbSetItem("rwa_user_tokens_v2", []);
+    idbSetItem("rwa_user_profile_v2", null);
+    idbSetItem("rwa_attempted_tests_full", {});
+    idbSetItem("rwa_bookmarked_questions_v1", []);
+    clearAuthCookies();
+
+    window.USER_TOKENS = [];
+    window.USER_PROFILE = null;
+    window.ATTEMPTED_TESTS = {};
+    window.BOOKMARKED_QUESTIONS = [];
+    if (window.state) {
+        window.state.activeTokenObj = null;
+        window.state.knownTestIds = {};
+    }
+    if (typeof window.createDefaultTsProStore === "function") {
+        window.TS_PRO_STORE = window.createDefaultTsProStore();
+    }
+
+    updateTokenBadge();
+    window.updateDashboardUI();
+    window.renderProfileTabView();
+};
+
+function triggerExpiredRelogin(msg) {
+    window.performCleanLocalLogout(true, "Session expired — auto logged out");
+    window.showRwaPopup({
+        title: "Session Expired",
+        message: msg || "Aapka login session expire ho gaya hai. Kripya OTP se dobara login karein.",
+        type: "warn", icon: "🔑", btnText: "Login Again"
+    });
+    openLoginModal("⚠️ आपका लॉगिन सेशन समाप्त हो गया है। कृपया OTP से दोबारा लॉगिन करें।");
+}
+
+function checkAndHandleExpiredToken(verifyWithServer = false) {
+    if (!isUserLoggedIn()) return false;
+    const tokObj = window.USER_TOKENS[0];
+    const tok = tokObj.token;
+
+    if (!isNewServerJwt(tok)) {
+        triggerExpiredRelogin("Naye RWA server ke liye kripya OTP se dobara login karein.");
+        return true;
+    }
+
+    if (typeof window.rwaIsJwtExpired === "function" && window.rwaIsJwtExpired(tok, 30)) {
+        tryRefreshSessionToken().then(newTok => {
+            if (!newTok) triggerExpiredRelogin("Aapka login token expire ho gaya hai. Kripya OTP se dobara login karein.");
+        });
+        return false;
+    }
+
+    if (verifyWithServer) {
+        workerApiFetch(`${API_BASE}/api/v1/app/me`, {
+            method: "GET",
+            headers: buildNewApiHeaders(tokObj, false, false)
+        }).then(async res => {
+            if (res.status === 401) {
+                const newTok = await tryRefreshSessionToken();
+                if (!newTok) triggerExpiredRelogin("RWA server ne aapka purana session expire kar diya hai. Kripya dobara OTP login karein.");
+            }
+        }).catch(() => {});
     }
     return false;
 }
