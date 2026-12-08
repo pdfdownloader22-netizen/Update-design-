@@ -1,12 +1,11 @@
 // =========================================================
 // RWA PAID TEST SERIES - ULTRA PRO TCS CBT ENGINE (tcs-engine.js)
-// Upgraded Dual-Engine:
-// 1. Fast Direct MongoDB Cloud Vault Load for Vault-Ready Tests
-// 2. New RWA v1 Server (apiSections, Fixed Sectional Timing, .bin Proxy, 0 Neg Marks)
-// 3. Old Legacy Fallback Kept Intact (terms.json + attempt.json + Multi-Worker)
-// 4. Auto MongoDB Vault Backup whenever ANY Token unlocks a New/Locked Test
-// 5. All Pro Features: Strict Mode, 4-Colour Heatmap, Spline Waveform,
-//    1-v-1 Challenge, Offline Submit Queue & Branded Scorecard PNG
+// Dual-Engine Final:
+// 1. Fast MongoDB Cloud Vault Load (_fromVault) + Legacy Terms Fallback
+// 2. New RWA v1 Server (assessments, attempts, apiSections, BOM-safe .bin Proxy, 0 Neg Marks)
+// 3. Old Legacy Engine Kept Intact (terms.json + attempt.json + Multi-Worker Failover)
+// 4. Exact Title, Series Tag & Official Section Name Preservation
+// 5. Auto MongoDB Vault Backup whenever ANY Token unlocks a Live Test
 // =========================================================
 
 let NEXT_BUILD_ID = localStorage.getItem("rwa_next_build_id") || "F-ERQCLcWoGEOcERgI52K";
@@ -400,12 +399,7 @@ window.saveAndExitForResume = function() {
 window.discardAndCloseTest = function() { clearPausedTestState(); window.closeTcsActionModal(); window.exitCbtTest(); };
 
 // =========================================================
-// DUAL-ENGINE LOADER:
-// 1. FAST DIRECT MONGODB VAULT LOAD FOR VAULT TESTS (_fromVault)
-// 2. NEW RWA v1 (.bin / .json + apiSections)
-// 3. OLD LEGACY KEPT INTACT (terms.json + attempt.json via Multi-Worker)
-// 4. LOCKED TEST FETCH FROM MONGODB CLOUD VAULT + IDB FALLBACK
-// 5. AUTOMATIC VAULT BACKUP WHENEVER ANY TOKEN UNLOCKS A NEW/LOCKED TEST
+// DUAL-ENGINE LOADER (VAULT + NEW v1 + OLD terms.json/attempt.json)
 // =========================================================
 function getLoggedInUserAuthDetails() {
     let tokObj = (tcsState.testMeta && tcsState.testMeta.tokenObj) || (window.state && window.state.activeTokenObj) || (Array.isArray(window.USER_TOKENS) && window.USER_TOKENS[0]) || null;
@@ -490,7 +484,6 @@ function saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exact
     }
 }
 
-// AUTO-BACKUP NEWLY UNLOCKED TESTS (FROM ANY TOKEN) TO MONGODB CLOUD VAULT
 function backupUnlockedTestToVault(t, loadedQuestions, orderedServerSections, exactTestMeta) {
     if (!t || !t.id || t.isCustom || !Array.isArray(loadedQuestions) || loadedQuestions.length === 0) return;
     if (typeof window.rwaSecureFetch !== "function") return;
@@ -562,7 +555,9 @@ async function fetchQuestionsUrlWithFallbacks(rawUrl) {
         try {
             const r = await fetch(u);
             if (r.ok) {
-                const arr = parseQPayload(await r.json());
+                const txt = (await r.text()).replace(/^\uFEFF/, "").trim();
+                if (!txt) continue;
+                const arr = parseQPayload(JSON.parse(txt));
                 if (arr.length > 0) return arr;
             }
         } catch {}
@@ -570,20 +565,115 @@ async function fetchQuestionsUrlWithFallbacks(rawUrl) {
     return [];
 }
 
+function hydrateSectionsFromApiList(apiSections, orderedServerSections, externalSecMap) {
+    if (!Array.isArray(apiSections) || apiSections.length === 0) return;
+    apiSections.forEach((sec, idx) => {
+        const sidPrimary = String(sec.cmsSectionId || sec.section_id || sec.id || (idx + 1)).trim();
+        const sidSecondary = String(sec.id || sec.cmsSectionId || (idx + 1)).trim();
+        const secTitle = String(sec.title || sec.name || sec.section_title || `Section ${sidPrimary}`).trim();
+        const secInfo = {
+            secId: sidPrimary,
+            name: secTitle,
+            fromApi: Boolean(sec.title || sec.name || sec.section_title),
+            partTitle: "",
+            rawIsOptional: Boolean(sec.optional || sec.is_optional),
+            fixedTiming: sec.fixedTiming ? (Number(sec.durationMinutes || sec.fixed_timing) || 0) : 0,
+            cutoffScore: 0,
+            numberOfQuestions: Number(sec.questionCount || sec.numberOfQuestions || 0) || 0,
+            maximumMarks: Number(sec.maxMarks || sec.maximumMarks || 0) || 0,
+            optGroup: sec.optionalGroup || sec.optGroup || "A",
+            orderIndex: idx
+        };
+        orderedServerSections.push(secInfo);
+        externalSecMap[sidPrimary] = secInfo;
+        externalSecMap[sidSecondary] = secInfo;
+    });
+}
+
+function hydrateSectionsFromVaultList(vaultSections, orderedServerSections, externalSecMap) {
+    if (!Array.isArray(vaultSections) || vaultSections.length === 0) return;
+    vaultSections.forEach((sec, idx) => {
+        const sid = String(sec.secId || sec.section_id || sec.id || (idx + 1)).trim();
+        const secTitle = String(sec.name || sec.title || sec.section_title || `Section ${sid}`).trim();
+        const secInfo = {
+            ...sec,
+            secId: sid,
+            name: secTitle,
+            fromApi: Boolean(sec.fromApi || sec.name || sec.title || sec.section_title),
+            orderIndex: typeof sec.orderIndex === "number" ? sec.orderIndex : idx
+        };
+        orderedServerSections.push(secInfo);
+        externalSecMap[sid] = secInfo;
+    });
+}
+
+function hydrateLegacyNextData(rawJsonData, exactTestMeta, orderedServerSections, externalSecMap, loadedQuestions) {
+    if (!rawJsonData || !rawJsonData.pageProps) return { exactTestMeta, pagePropsObj: null };
+    const pagePropsObj = rawJsonData.pageProps;
+    const legacyMeta = pagePropsObj.test || {};
+    const mergedMeta = {
+        ...legacyMeta,
+        ...exactTestMeta,
+        title: exactTestMeta.title || legacyMeta.title || ""
+    };
+
+    const rawSectionsArray =
+        (Array.isArray(pagePropsObj.testSections) && pagePropsObj.testSections) ||
+        (Array.isArray(pagePropsObj.test_sections) && pagePropsObj.test_sections) ||
+        (Array.isArray(legacyMeta.testSections) && legacyMeta.testSections) ||
+        (Array.isArray(legacyMeta.test_sections) && legacyMeta.test_sections) || [];
+
+    if (orderedServerSections.length === 0 && rawSectionsArray.length > 0) {
+        rawSectionsArray.forEach((sec, idx) => {
+            const sidPrimary = String(sec.section_id || sec.id || sec.subjectid || (idx + 1)).trim();
+            const sidSecondary = String(sec.id || sec.section_id || (idx + 1)).trim();
+            const secTitle = String(sec.section_title || sec.section_name || sec.title || sec.part_title || `Section ${sidPrimary}`).trim();
+            const secInfo = {
+                secId: sidPrimary,
+                name: secTitle,
+                fromApi: Boolean(sec.section_title || sec.section_name || sec.title),
+                partTitle: String(sec.part_title || "").trim(),
+                rawIsOptional: String(sec.is_optional || "0") === "1",
+                fixedTiming: parseFloat(sec.fixed_timing || 0) || 0,
+                cutoffScore: parseFloat(sec.cutoff_score || 0) || 0,
+                numberOfQuestions: parseInt(sec.numberOfQuestions || sec.no_of_questions || 0) || 0,
+                maximumMarks: parseFloat(sec.maximumMarks || sec.max_marks || 0) || 0,
+                optGroup: sec.optional_group || "A",
+                orderIndex: idx
+            };
+            orderedServerSections.push(secInfo);
+            externalSecMap[sidPrimary] = secInfo;
+            externalSecMap[sidSecondary] = secInfo;
+            if (loadedQuestions.length === 0 && Array.isArray(sec.questions) && sec.questions.length > 0) {
+                sec.questions.forEach(q => loadedQuestions.push({ ...q, section_id: sidPrimary, section_name: secTitle }));
+            }
+        });
+    }
+    return { exactTestMeta: mergedMeta, pagePropsObj, legacyMeta };
+}
+
 async function fetchQuestionsAndSectionsForMeta(t) {
     let exactTestMeta = { ...t }, pagePropsObj = null, loadedQuestions = [], externalSecMap = {}, orderedServerSections = [];
 
-    // 0. FAST PATH: Agar test Vault se mark hai (_fromVault), toh seedha MongoDB Vault se load karo!
+    // 0. FAST PATH FOR VAULT TESTS (_fromVault): Direct MongoDB Vault + Legacy terms/attempt fallback if sections missing
     if (t._fromVault && !t.test_questions_url) {
         const directVault = await fetchTestFromCloudVault(t.id);
         if (directVault && Array.isArray(directVault.questions) && directVault.questions.length > 0) {
-            exactTestMeta = { ...(directVault.terms_meta || {}), ...exactTestMeta };
-            (directVault.sections || []).forEach((sec, idx) => {
-                const sid = String(sec.secId || sec.section_id || (idx + 1));
-                const secInfo = { ...sec, secId: sid, orderIndex: typeof sec.orderIndex === "number" ? sec.orderIndex : idx };
-                orderedServerSections.push(secInfo);
-                externalSecMap[sid] = secInfo;
-            });
+            exactTestMeta = {
+                ...(directVault.terms_meta || {}),
+                ...exactTestMeta,
+                title: exactTestMeta.title || (directVault.terms_meta && directVault.terms_meta.title) || directVault.title || ""
+            };
+            hydrateSectionsFromVaultList(directVault.sections, orderedServerSections, externalSecMap);
+            if (orderedServerSections.length === 0 && Array.isArray(t.apiSections) && t.apiSections.length > 0) {
+                hydrateSectionsFromApiList(t.apiSections, orderedServerSections, externalSecMap);
+            }
+            if (orderedServerSections.length === 0) {
+                const legacyData = await fetchRwaNextTermsData(t);
+                const legacyRes = hydrateLegacyNextData(legacyData, exactTestMeta, orderedServerSections, externalSecMap, directVault.questions);
+                exactTestMeta = legacyRes.exactTestMeta;
+                pagePropsObj = legacyRes.pagePropsObj;
+            }
             const defPos = parseMarksSafe(exactTestMeta.positive_marks, 2);
             const defNeg = parseMarksSafe(exactTestMeta.negative_marks, 0);
             loadedQuestions = directVault.questions.map(q => ({
@@ -597,31 +687,10 @@ async function fetchQuestionsAndSectionsForMeta(t) {
         }
     }
 
-    // 1. NEW RWA v1 Server API Sections (Exact Order, Optional & Fixed Sectional Timing)
-    if (Array.isArray(t.apiSections) && t.apiSections.length > 0) {
-        t.apiSections.forEach((sec, idx) => {
-            const sidPrimary = String(sec.cmsSectionId || sec.id || (idx + 1)).trim();
-            const sidSecondary = String(sec.id || sec.cmsSectionId || (idx + 1)).trim();
-            const secTitle = String(sec.title || sec.name || `Section ${sidPrimary}`).trim();
-            const secInfo = {
-                secId: sidPrimary,
-                name: secTitle,
-                partTitle: "",
-                rawIsOptional: Boolean(sec.optional || sec.is_optional),
-                fixedTiming: sec.fixedTiming ? (Number(sec.durationMinutes) || 0) : 0,
-                cutoffScore: 0,
-                numberOfQuestions: Number(sec.questionCount || 0) || 0,
-                maximumMarks: Number(sec.maxMarks || 0) || 0,
-                optGroup: sec.optionalGroup || "A",
-                orderIndex: idx
-            };
-            orderedServerSections.push(secInfo);
-            externalSecMap[sidPrimary] = secInfo;
-            externalSecMap[sidSecondary] = secInfo;
-        });
-    }
+    // 1. NEW RWA v1 Server API Sections (Exact Order, Official Titles, Optional & Fixed Sectional Timing)
+    hydrateSectionsFromApiList(t.apiSections, orderedServerSections, externalSecMap);
 
-    // 2. Run New v1 Questions URL fetch + MongoDB Cloud Vault read in parallel
+    // 2. Run New v1 .bin/.json Questions URL fetch + MongoDB Cloud Vault read in parallel
     const v1QuestionUrl = t.test_questions_url || t.questions_url || "";
     const [v1LiveQs, vaultDoc] = await Promise.all([
         v1QuestionUrl ? fetchQuestionsUrlWithFallbacks(v1QuestionUrl) : Promise.resolve([]),
@@ -631,48 +700,16 @@ async function fetchQuestionsAndSectionsForMeta(t) {
     loadedQuestions = Array.isArray(v1LiveQs) ? v1LiveQs : [];
     let loadedFromLiveServer = loadedQuestions.length > 0;
 
-    // 3. OLD LEGACY FALLBACK KEPT INTACT (terms.json & attempt.json via Multi-Worker)
+    // 3. OLD LEGACY ENGINE KEPT INTACT (terms.json & attempt.json via Multi-Worker)
     if (loadedQuestions.length === 0 || orderedServerSections.length === 0) {
         const rawJsonData = await fetchRwaNextTermsData(t);
         if (rawJsonData && rawJsonData.pageProps) {
-            pagePropsObj = rawJsonData.pageProps;
-            const legacyMeta = pagePropsObj.test || {};
-            exactTestMeta = { ...legacyMeta, ...exactTestMeta };
+            const legacyRes = hydrateLegacyNextData(rawJsonData, exactTestMeta, orderedServerSections, externalSecMap, loadedQuestions);
+            exactTestMeta = legacyRes.exactTestMeta;
+            pagePropsObj = legacyRes.pagePropsObj;
 
-            const rawSectionsArray =
-                (Array.isArray(pagePropsObj.testSections) && pagePropsObj.testSections) ||
-                (Array.isArray(pagePropsObj.test_sections) && pagePropsObj.test_sections) ||
-                (Array.isArray(legacyMeta.testSections) && legacyMeta.testSections) ||
-                (Array.isArray(legacyMeta.test_sections) && legacyMeta.test_sections) || [];
-
-            if (orderedServerSections.length === 0 && rawSectionsArray.length > 0) {
-                rawSectionsArray.forEach((sec, idx) => {
-                    const sidPrimary = String(sec.section_id || sec.id || sec.subjectid || (idx + 1)).trim();
-                    const sidSecondary = String(sec.id || sec.section_id || (idx + 1)).trim();
-                    const secTitle = String(sec.section_title || sec.section_name || sec.title || sec.part_title || `Section ${sidPrimary}`).trim();
-                    const secInfo = {
-                        secId: sidPrimary,
-                        name: secTitle,
-                        partTitle: String(sec.part_title || "").trim(),
-                        rawIsOptional: String(sec.is_optional || "0") === "1",
-                        fixedTiming: parseFloat(sec.fixed_timing || 0) || 0,
-                        cutoffScore: parseFloat(sec.cutoff_score || 0) || 0,
-                        numberOfQuestions: parseInt(sec.numberOfQuestions || sec.no_of_questions || 0) || 0,
-                        maximumMarks: parseFloat(sec.maximumMarks || sec.max_marks || 0) || 0,
-                        optGroup: sec.optional_group || "A",
-                        orderIndex: idx
-                    };
-                    orderedServerSections.push(secInfo);
-                    externalSecMap[sidPrimary] = secInfo;
-                    externalSecMap[sidSecondary] = secInfo;
-                    if (loadedQuestions.length === 0 && Array.isArray(sec.questions) && sec.questions.length > 0) {
-                        sec.questions.forEach(q => loadedQuestions.push({ ...q, section_id: sidPrimary, section_name: secTitle }));
-                    }
-                });
-            }
-
-            if (loadedQuestions.length === 0) {
-                const legacyQField = legacyMeta.test_questions_url || legacyMeta.test_questions_url_2 || "";
+            if (loadedQuestions.length === 0 && legacyRes.legacyMeta) {
+                const legacyQField = legacyRes.legacyMeta.test_questions_url || legacyRes.legacyMeta.test_questions_url_2 || "";
                 if (legacyQField) {
                     loadedQuestions = await fetchQuestionsUrlWithFallbacks(legacyQField);
                 }
@@ -684,13 +721,12 @@ async function fetchQuestionsAndSectionsForMeta(t) {
     // 4. Fill missing section metadata from MongoDB Vault if needed
     const vaultHasQuestions = Boolean(vaultDoc && Array.isArray(vaultDoc.questions) && vaultDoc.questions.length > 0);
     if (orderedServerSections.length === 0 && vaultDoc && Array.isArray(vaultDoc.sections) && vaultDoc.sections.length > 0) {
-        exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...exactTestMeta };
-        vaultDoc.sections.forEach((sec, idx) => {
-            const sid = String(sec.secId || sec.section_id || (idx + 1));
-            const secInfo = { ...sec, secId: sid, orderIndex: typeof sec.orderIndex === "number" ? sec.orderIndex : idx };
-            orderedServerSections.push(secInfo);
-            externalSecMap[sid] = secInfo;
-        });
+        exactTestMeta = {
+            ...(vaultDoc.terms_meta || {}),
+            ...exactTestMeta,
+            title: exactTestMeta.title || (vaultDoc.terms_meta && vaultDoc.terms_meta.title) || vaultDoc.title || ""
+        };
+        hydrateSectionsFromVaultList(vaultDoc.sections, orderedServerSections, externalSecMap);
     }
 
     // 5. Save locally + Auto-Backup newly unlocked live tests to MongoDB Cloud Vault
@@ -701,7 +737,11 @@ async function fetchQuestionsAndSectionsForMeta(t) {
         }
     } else if (vaultHasQuestions) {
         loadedQuestions = vaultDoc.questions;
-        exactTestMeta = { ...(vaultDoc.terms_meta || {}), ...exactTestMeta };
+        exactTestMeta = {
+            ...(vaultDoc.terms_meta || {}),
+            ...exactTestMeta,
+            title: exactTestMeta.title || (vaultDoc.terms_meta && vaultDoc.terms_meta.title) || vaultDoc.title || ""
+        };
         saveTestToLocalCacheBg(t, loadedQuestions, orderedServerSections, exactTestMeta);
         if (typeof window.tsToast === "function") window.tsToast("☁️ MongoDB Vault se Test unlock hokar load hua!", "success");
     } else if (typeof window.rwaIdbGet === "function") {
@@ -709,11 +749,7 @@ async function fetchQuestionsAndSectionsForMeta(t) {
         if (localDoc && Array.isArray(localDoc.questions) && localDoc.questions.length > 0) {
             loadedQuestions = localDoc.questions;
             exactTestMeta = { ...(localDoc.terms_meta || {}), ...exactTestMeta };
-            (localDoc.sections || []).forEach((s, i) => {
-                const sid = String(s.secId || (i + 1));
-                orderedServerSections.push(s);
-                externalSecMap[sid] = s;
-            });
+            hydrateSectionsFromVaultList(localDoc.sections, orderedServerSections, externalSecMap);
             if (typeof window.tsToast === "function") window.tsToast("💾 Loaded from Device Offline Cache!", "info");
         }
     }
@@ -745,6 +781,8 @@ window.launchCustomQuestionsTcs = function(title, questionsArr, mins = 15) {
     ["live-test-screen", "submit-screen", "analysis-screen", "solutions-screen", "full-sol-screen"].forEach(id => document.getElementById(id)?.classList.add("tcs-hidden"));
     document.getElementById("start-screen")?.classList.remove("tcs-hidden");
     document.getElementById("tcs-start-title").textContent = meta.title;
+    const seriesTagEl = document.getElementById("tcs-series-tag");
+    if (seriesTagEl) seriesTagEl.textContent = "CUSTOM PRACTICE";
     if (typeof window.tsLogActivity === "function") window.tsLogActivity("START_CUSTOM_MOCK", meta.title);
     prepareAllSectionsAndRenderStart({}, [], true);
 };
@@ -757,7 +795,12 @@ window.launchTcsCbtEngine = async function(tKey) {
     window.showSlide("slideTestAttempt");
     ["live-test-screen", "submit-screen", "analysis-screen", "solutions-screen", "full-sol-screen"].forEach(id => document.getElementById(id)?.classList.add("tcs-hidden"));
     document.getElementById("start-screen")?.classList.remove("tcs-hidden");
-    document.getElementById("tcs-start-title").textContent = t.title || "";
+    document.getElementById("tcs-start-title").textContent = t.title || "Mock Test";
+    const seriesTagEl = document.getElementById("tcs-series-tag");
+    if (seriesTagEl) {
+        const tagTitle = (window.state && window.state.activeSeriesTitle) || t.examTheme || "TCS CBT PATTERN";
+        seriesTagEl.textContent = String(tagTitle).slice(0, 32);
+    }
     document.getElementById("subjects-selection-container").innerHTML = `<div style="text-align:center; padding:22px; font-weight:800; color:#1a237e;">🔄 Test Loading...</div>`;
     const statsBox = document.querySelector("#start-screen .stats-box"); if (statsBox) statsBox.style.display = "none";
     const startBtn = document.getElementById("tcs-start-btn"); if (startBtn) { startBtn.disabled = true; startBtn.textContent = "Test Loading..."; }
@@ -776,14 +819,22 @@ window.launchTcsCbtEngine = async function(tKey) {
     }
 
     if (exactTestMeta && typeof exactTestMeta === "object") {
-        tcsState.testMeta = { ...tcsState.testMeta, ...exactTestMeta };
+        tcsState.testMeta = {
+            ...tcsState.testMeta,
+            ...exactTestMeta,
+            title: exactTestMeta.title || tcsState.testMeta.title || t.title || "Mock Test"
+        };
         const dynamicPdf = exactTestMeta.pdf_url || exactTestMeta.pdf_summary_link || exactTestMeta.solution_pdf_summary_link || exactTestMeta.test_solutions_pdf || "";
         if (dynamicPdf && typeof resolvePdfUrl === "function") tcsState.testMeta.resolvedPdf = resolvePdfUrl(dynamicPdf, exactTestMeta.pdf_url);
         if (exactTestMeta.language) tcsState.lang = String(exactTestMeta.language).toLowerCase().startsWith("hi") ? "hi" : "en";
         else if (Array.isArray(exactTestMeta.test_languages) && exactTestMeta.test_languages.length === 1) tcsState.lang = String(exactTestMeta.test_languages[0]).toLowerCase().includes("hindi") ? "hi" : "en";
     }
 
-    document.getElementById("tcs-start-title").textContent = tcsState.testMeta.title || "";
+    document.getElementById("tcs-start-title").textContent = tcsState.testMeta.title || t.title || "Mock Test";
+    if (seriesTagEl) {
+        const tagTitle = (window.state && window.state.activeSeriesTitle) || tcsState.testMeta.examTheme || "TCS CBT PATTERN";
+        seriesTagEl.textContent = String(tagTitle).slice(0, 32);
+    }
     if (statsBox) statsBox.style.display = "block";
     if (startBtn) startBtn.disabled = false;
     prepareAllSectionsAndRenderStart(externalSecMap, orderedServerSections, true);
@@ -794,9 +845,13 @@ function prepareAllSectionsAndRenderStart(externalSecMap = {}, orderedServerSect
     if (Array.isArray(orderedServerSections) && orderedServerSections.length) {
         orderedServerSections.forEach(s => groupMap.set(String(s.secId), { secId: String(s.secId), name: s.name, secMeta: s, questions: [] }));
     }
+
+    const singleServerSec = (Array.isArray(orderedServerSections) && orderedServerSections.length === 1) ? orderedServerSections[0] : null;
     tcsState.rawAllQuestions.forEach((q, idx) => {
-        const secId = String(q.section_id || q.part_id || q.subject_id || "1").trim(), ext = externalSecMap[secId];
-        const canonicalSecId = ext ? String(ext.secId) : secId;
+        const rawSecId = String(q.section_id || q.part_id || q.subject_id || "").trim();
+        let ext = rawSecId ? externalSecMap[rawSecId] : null;
+        if (!ext && singleServerSec) ext = singleServerSec;
+        const canonicalSecId = ext ? String(ext.secId) : (rawSecId || "1");
         if (!groupMap.has(canonicalSecId)) {
             const nm = (ext && ext.name) || q.section_name || q.section_title || q.subject_name || q.part_title || q.subject || `Section ${canonicalSecId}`;
             groupMap.set(canonicalSecId, { secId: canonicalSecId, name: String(nm).trim(), secMeta: ext || null, questions: [] });
@@ -810,7 +865,7 @@ function prepareAllSectionsAndRenderStart(externalSecMap = {}, orderedServerSect
         const ext = secObj.secMeta || externalSecMap[secId] || {};
         let secMarks = 0; secObj.questions.forEach(q => { secMarks += parseMarksSafe(q.positive_marks, 0); });
         const rawIsOpt = Boolean(ext.rawIsOptional) || secObj.questions.some(q => String(q.is_optional || q.optional || "0") === "1");
-        const smartName = detectSmartSubjectName(secId, secObj.questions, secObj.name);
+        const smartName = (ext.fromApi && ext.name) ? ext.name : detectSmartSubjectName(secId, secObj.questions, secObj.name);
         parsedSections.push({
             secId, name: smartName, questions: secObj.questions, rawIsOptional: rawIsOpt, isOptional: false,
             fixedTiming: parseFloat(ext.fixedTiming || 0) || 0, numberOfQuestions: ext.numberOfQuestions || secObj.questions.length,
