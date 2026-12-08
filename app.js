@@ -1181,27 +1181,56 @@ function processPendingBotSync() {
     trySend();
 }
 
-async function requestOtpFromRwaServer(phone) {
+function extractOtpRequestId(data) {
+    if (!data || typeof data !== "object") return "";
+    return String(
+        data.otpRequestId ||
+        (data.otp && data.otp.otpRequestId) ||
+        (data.challenge && data.challenge.otpRequestId) ||
+        (data.data && data.data.otpRequestId) ||
+        ""
+    ).trim();
+}
+
+async function requestOtpFromRwaServer(phone, isResend = false) {
     const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
-    const startRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/start`, {
-        method: "POST",
-        headers: buildNewApiHeaders(null, true, true),
-        body: JSON.stringify({ identifier: cleanPhone, supports: ["old_password"] })
-    });
-    if (startRes.networkError) {
-        return { ok: false, message: "Cloudflare Worker reach nahi ho raha! Kripya thodi der baad try karein." };
+
+    // Step 1: First attempt par /start call karein (agar /start ne hi OTP bhej diya toh /otp-send dubara mat chalao)
+    if (!isResend) {
+        const startRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/start`, {
+            method: "POST",
+            headers: buildNewApiHeaders(null, true, true),
+            body: JSON.stringify({ identifier: cleanPhone, supports: ["old_password"] })
+        });
+        if (startRes.networkError) {
+            return { ok: false, message: "Cloudflare Worker reach nahi ho raha! Kripya thodi der baad try karein." };
+        }
+
+        const startOtpId = extractOtpRequestId(startRes.data);
+        if (startRes.ok && startOtpId) {
+            pendingOtpRequestId = startOtpId;
+            return { ok: true, message: "OTP Sent Successfully" };
+        }
     }
 
+    // Step 2: Sirf tab /otp-send call karein jab /start se otpRequestId na mila ho ya user ne Resend dabaya ho
     const otpRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/otp-send`, {
         method: "POST",
         headers: buildNewApiHeaders(null, true, true),
         body: JSON.stringify({ phone: cleanPhone, purpose: "login" })
     });
 
-    if (otpRes.ok && otpRes.data && otpRes.data.otpRequestId) {
-        pendingOtpRequestId = otpRes.data.otpRequestId;
+    const sentOtpId = extractOtpRequestId(otpRes.data);
+    if (sentOtpId) {
+        pendingOtpRequestId = sentOtpId;
         return { ok: true, message: "OTP Sent Successfully" };
     }
+
+    // Agar 429 aaya par pichhla otpRequestId already active hai, toh verify screen open hone dein
+    if (otpRes.status === 429 && pendingOtpRequestId) {
+        return { ok: true, message: "OTP pehle hi bhej diya gaya hai, SMS wala OTP dalein." };
+    }
+
     const errMsg = (otpRes.data && otpRes.data.error && otpRes.data.error.message) || `HTTP ${otpRes.status}`;
     return { ok: false, message: `OTP bhejne mein samasya aayi (${errMsg}).` };
 }
