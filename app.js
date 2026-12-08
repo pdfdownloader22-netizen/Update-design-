@@ -1255,62 +1255,56 @@ function processPendingBotSync() {
 
 async function requestOtpFromRwaServer(phone) {
     const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
-    let lastServerMsg = "";
-    for (const ep of [`/get/sendotp?phone=${encodeURIComponent(cleanPhone)}`, `/get/otplogin?phone=${encodeURIComponent(cleanPhone)}`, `/get/resend_otp?phone=${encodeURIComponent(cleanPhone)}`]) {
-        const json = await callRwaAuthEndpoint(ep, "GET");
-        if (json) {
-            const msg = String(json.message || json.msg || "");
-            if (Number(json.status) === 200 || json.status === true || /otp|sent|sended|success/i.test(msg)) return { ok: true, message: msg || "OTP Sent Successfully" };
-            if (msg) lastServerMsg = msg;
-        }
+    const startRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/start`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: JSON.stringify({ identifier: cleanPhone, supports: ["old_password"] })
+    });
+    if (startRes.networkError) {
+        return { ok: false, message: "Cloudflare Worker reach nahi ho raha! Kripya thodi der baad try karein." };
     }
-    for (const ep of ["/post/send_login_otp", "/post/otplogin"]) {
-        const fd = new URLSearchParams(); fd.append("phone", cleanPhone); fd.append("username", cleanPhone);
-        const json = await callRwaAuthEndpoint(ep, "POST", fd);
-        if (json) {
-            const msg = String(json.message || json.msg || "");
-            if (Number(json.status) === 200 || json.status === true || /otp|sent|sended|success/i.test(msg)) return { ok: true, message: msg || "OTP Sent Successfully" };
-            if (msg) lastServerMsg = msg;
-        }
-    }
-    return { ok: false, message: lastServerMsg || "Server se OTP bhejne mein samasya aayi. Kripya apna registered number check karein." };
-}
 
-function extractAuthFromVerifyResponse(json) {
-    if (!json || typeof json !== "object") return null;
-    if (!(Number(json.status) === 200 || json.status === true || json.user || json.token || json.jwt)) return null;
-    const candidates = [json.user, Array.isArray(json.data) ? json.data[0] : json.data, json.result, json].filter(c => c && typeof c === "object");
-    for (const c of candidates) {
-        const tok = c.token || c.jwt || c.auth_token || c.access_token || json.token || json.jwt || "";
-        if (tok && typeof tok === "string" && tok.length > 10) {
-            const jwtSessionUser = extractSessionUserFromJwt(tok);
-            const uid = String(c.userid || c.id || c.user_id || json.userid || json.id || json.user_id || jwtSessionUser.id || extractUidFromJwt(tok) || "").trim();
-            return { ...jwtSessionUser, ...c, token: tok.trim(), userid: uid };
-        }
+    const otpRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/otp-send`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: JSON.stringify({ phone: cleanPhone, purpose: "login" })
+    });
+
+    if (otpRes.ok && otpRes.data && otpRes.data.otpRequestId) {
+        pendingOtpRequestId = otpRes.data.otpRequestId;
+        return { ok: true, message: "OTP Sent Successfully" };
     }
-    return null;
+    const errMsg = (otpRes.data && otpRes.data.error && otpRes.data.error.message) || `HTTP ${otpRes.status}`;
+    return { ok: false, message: `OTP bhejne mein samasya aayi (${errMsg}).` };
 }
 
 async function verifyOtpOnRwaServer(phone, otp) {
-    const cleanPhone = String(phone).replace(/\D/g, "").slice(-10), cleanOtp = String(otp).trim();
-    for (const ep of [
-        `/get/otpverify?useremail=${encodeURIComponent(cleanPhone)}&otp=${encodeURIComponent(cleanOtp)}&device_type=WEB&mydeviceid=&extra_details=1`,
-        `/get/verify_login_otp?username=${encodeURIComponent(cleanPhone)}&otp=${encodeURIComponent(cleanOtp)}&mydeviceid=&extra_details=1`,
-        `/get/verify_login_otp?username=${encodeURIComponent(cleanPhone)}&otp=${encodeURIComponent(cleanOtp)}`,
-        `/get/verify_login_otp?phone=${encodeURIComponent(cleanPhone)}&otp=${encodeURIComponent(cleanOtp)}&device_type=WEB&mydeviceid=&extra_details=1`,
-        `/get/otpverify?useremail=${encodeURIComponent(cleanPhone)}&phone=${encodeURIComponent(cleanPhone)}&otp=${encodeURIComponent(cleanOtp)}`
-    ]) {
-        const ex = extractAuthFromVerifyResponse(await callRwaAuthEndpoint(ep, "GET"));
-        if (ex) return ex;
-    }
-    for (const ep of ["/post/verify_login_otp", "/post/otp_verify"]) {
-        const fd = new URLSearchParams();
-        fd.append("username", cleanPhone); fd.append("phone", cleanPhone); fd.append("otp", cleanOtp);
-        fd.append("device_type", "WEB"); fd.append("mydeviceid", ""); fd.append("devicetoken", ""); fd.append("extra_details", "1");
-        const ex = extractAuthFromVerifyResponse(await callRwaAuthEndpoint(ep, "POST", fd));
-        if (ex) return ex;
-    }
-    return null;
+    const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
+    const cleanOtp = String(otp).replace(/\D/g, "").slice(0, 4);
+    if (!pendingOtpRequestId || cleanOtp.length < 4) return null;
+
+    const verifyRes = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/otp-verify`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: JSON.stringify({ otpRequestId: pendingOtpRequestId, code: cleanOtp })
+    });
+
+    const accessToken =
+        (verifyRes.data && verifyRes.data.session && verifyRes.data.session.accessToken) ||
+        (verifyRes.data && verifyRes.data.accessToken) || "";
+
+    if (!verifyRes.ok || !accessToken) return null;
+
+    const cleanTok = cleanRawToken(accessToken);
+    const uObj = (verifyRes.data && verifyRes.data.session && verifyRes.data.session.user) || (verifyRes.data && verifyRes.data.user) || {};
+    const uid = String(uObj.id || extractUidFromJwt(cleanTok));
+    pendingOtpRequestId = "";
+
+    return {
+        ...normalizeUserProfile(uObj, uid, cleanPhone),
+        token: cleanTok,
+        userid: uid
+    };
 }
 
 function formatIndianPhoneDisplay(phone10) {
