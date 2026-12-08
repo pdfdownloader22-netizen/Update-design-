@@ -2,7 +2,7 @@
 // RWA ULTRA SECURITY CLIENT (rwa-security.js)
 // Layer 1: Signed Request (HMAC-SHA256 + Unix Timestamp)
 // Layer 2: End-to-End AES-256-CBC Encrypted Tunnel (Request + Response)
-// Layer 3: Persistent Device Fingerprint + Console Leak Shield
+// Layer 3: Persistent Device Fingerprint + Safe Base64URL JWT Check
 // =========================================================
 
 (function initRwaSecurityShield() {
@@ -133,13 +133,19 @@
 
     window.rwaGetDeviceId = getOrCreateDeviceId;
 
-    // JWT Client-Side Expiry Checker (Used by Expired Token Auto-Logout Guard)
+    // JWT Client-Side Expiry Checker (Safe Base64URL Padding for RWA v1 + Legacy JWT)
     window.rwaIsJwtExpired = function(jwtStr, graceSeconds = 30) {
         if (!jwtStr || typeof jwtStr !== "string" || !jwtStr.includes(".")) return true;
         try {
-            const parts = jwtStr.trim().split(".");
+            const clean = jwtStr.trim().replace(/^Bearer\s+/i, "");
+            const parts = clean.split(".");
             if (parts.length < 2) return true;
-            const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+            let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+            const pad = b64.length % 4;
+            if (pad === 2) b64 += "==";
+            else if (pad === 3) b64 += "=";
+            else if (pad === 1) return true;
+
             const jsonStr = decodeURIComponent(
                 atob(b64).split("").map(c => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2)).join("")
             );
