@@ -1434,8 +1434,9 @@ window.handleLogout = handleLogout;
 // =====================================================
 window.state = {
     currentSlide: "slideExplorer", previousSlide: "slideExplorer", activeAppTab: "tests", view: "ts_list",
-    activeTokenObj: window.USER_TOKENS[0] || null, currentPdfUrl: "", tsMode: "paid_ts", activeSeriesId: null,
-    activeSeriesTitle: "", activeTsSubId: null, activeTsSubName: "", testMap: {}, pendingTestKey: null, pendingPdfKey: null,
+    activeTokenObj: window.USER_TOKENS[0] || null, seriesTokenMap: {}, currentPdfUrl: "", tsMode: "paid_ts",
+    activeComboId: null, activeComboTitle: "", activeSeriesId: null, activeSeriesTitle: "",
+    activeTsSubId: null, activeTsSubName: "", testMap: {}, pendingTestKey: null, pendingPdfKey: null,
     totalSeriesCount: 0, totalTestsCount: 0, knownTestIds: {}, allSeriesCombined: [], activeSeriesCategory: "all",
     lastRenderedTestList: [], activeTestFilter: "all"
 };
