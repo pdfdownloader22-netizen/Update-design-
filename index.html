@@ -938,7 +938,7 @@
         </div>
     </div>
 
-    <!-- ORIGINAL 2-SLIDE PURPLE OTP LOGIN MODAL (100% UNCHANGED) -->
+    <!-- 3-SLIDE PURPLE OTP + RESET PASSWORD LOGIN MODAL -->
     <div id="loginModal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-3.5 hidden">
         <div class="rwa-auth-card max-w-[390px] w-full animate-slideInSmooth">
             <button id="otpBackArrowBtn" type="button" onclick="resetOtpModalToPhoneStep()" class="hidden absolute top-4 left-4 z-20 w-9 h-9 rounded-full bg-white shadow-md border border-purple-100 flex items-center justify-center text-slate-800 font-black text-base cursor-pointer hover:bg-purple-50" title="Back">←</button>
@@ -1022,6 +1022,27 @@
                     <div><button id="btnResendOtp" type="button" onclick="sendLoginOtp(true)" class="text-xs font-extrabold text-purple-700 underline bg-transparent border-0 cursor-pointer">🔄 OTP दोबारा भेजें (Resend OTP)</button></div>
                 </div>
                 <button id="btnVerifyOtp" type="button" onclick="verifyLoginOtp()" class="rwa-purple-btn w-full py-3.5 text-base flex items-center justify-center gap-2"><span>➔</span><span>लॉगिन करें</span></button>
+            </div>
+
+            <!-- SLIDE 3: SET NEW PASSWORD (FOR OLD USERS WITH password_expired) -->
+            <div id="otpStepResetPassBox" class="px-6 pt-2 pb-6 space-y-4 hidden rwa-slide-anim">
+                <div class="text-center">
+                    <h3 class="text-2xl font-black text-slate-900 tracking-tight">नया पासवर्ड सेट करें</h3>
+                    <p class="text-xs font-extrabold text-slate-600 mt-1">नए सर्वर पर लॉगिन के लिए एक मजबूत पासवर्ड बनाएं</p>
+                </div>
+                <div class="space-y-2.5">
+                    <div class="bg-white border-2 border-purple-200 focus-within:border-purple-600 rounded-2xl px-3.5 py-3 flex items-center gap-2.5 shadow-sm">
+                        <span class="text-base leading-none select-none">🔒</span>
+                        <input id="resetNewPassInput" type="password" placeholder="नया पासवर्ड दर्ज करें (min 6 अक्षर)" class="w-full bg-transparent text-sm font-extrabold text-slate-900 placeholder:text-slate-400 outline-none">
+                    </div>
+                    <div class="bg-white border-2 border-purple-200 focus-within:border-purple-600 rounded-2xl px-3.5 py-3 flex items-center gap-2.5 shadow-sm">
+                        <span class="text-base leading-none select-none">✅</span>
+                        <input id="resetConfirmPassInput" type="password" placeholder="पासवर्ड दोबारा दर्ज करें" onkeydown="if(event.key==='Enter') submitResetPasswordAndLogin()" class="w-full bg-transparent text-sm font-extrabold text-slate-900 placeholder:text-slate-400 outline-none">
+                    </div>
+                </div>
+                <button id="btnResetPasswordLogin" type="button" onclick="submitResetPasswordAndLogin()" class="rwa-purple-btn w-full py-3.5 text-base flex items-center justify-center gap-2">
+                    <span>🔐</span><span>पासवर्ड सेट करें और लॉगिन करें</span>
+                </button>
             </div>
 
             <div class="w-full overflow-hidden leading-none">
