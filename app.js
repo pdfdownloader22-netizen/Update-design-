@@ -1159,26 +1159,36 @@ function showLoginStatus(msg, type) {
     alertBox.innerHTML = msg;
 }
 
-async function callRwaAuthEndpoint(endpoint, method = "GET", formParams = null) {
-    const targetFullUrl = `${API_BASE}${endpoint}`;
-    for (const extra of [{}, { "User-ID": "-1" }]) {
-        try {
-            const headers = { ...RWA_CORS_SAFE_HEADERS, ...extra };
-            const fetchOpts = { method, headers };
-            if (method === "POST" && formParams) { headers["Content-Type"] = "application/x-www-form-urlencoded"; fetchOpts.body = formParams.toString(); }
-            const res = await fetch(targetFullUrl, fetchOpts);
-            if (res.ok) { const json = await res.json(); if (json) return json; }
-        } catch {}
-    }
-    if (method === "GET") {
-        try {
-            const cookieStr = `base_url=${encodeURIComponent(API_BASE + "/")}`;
-            const res = await fetch(`${RWA_DEDICATED_WORKER}${encodeURIComponent(targetFullUrl)}&cookie=${encodeURIComponent(cookieStr)}&base_url=${encodeURIComponent(API_BASE + "/")}`);
-            if (res.ok) { const json = await res.json(); if (json) return json; }
-        } catch {}
-        if (window.WORKER_RAW_PROXY) {
-            try { const res = await fetch(window.WORKER_RAW_PROXY + encodeURIComponent(targetFullUrl)); if (res.ok) { const json = await res.json(); if (json) return json; } } catch {}
-        }
+function normalizeUserProfile(raw, fallbackUid = "", fallbackPhone = "") {
+    if (!raw || typeof raw !== "object") return null;
+    const cats = Array.isArray(raw.categories)
+        ? raw.categories.map(c => c.name || c).filter(Boolean).join(", ")
+        : "";
+    const uid = String(raw.id || raw.userid || fallbackUid || "");
+    return {
+        id: uid,
+        userid: uid,
+        name: raw.fullName || raw.name || `Student #${uid}`,
+        email: raw.email || "N/A",
+        phone: raw.phone || fallbackPhone || "N/A",
+        username: raw.username || raw.phone || fallbackPhone || "N/A",
+        state: raw.state || "N/A",
+        district: raw.city || raw.district || "N/A",
+        info_1: cats || raw.info_1 || "UR",
+        info_2: raw.info_2 || (raw.hasPassword ? "Password Active" : "OTP Account"),
+        refer_code: raw.refer_code || "N/A",
+        datetime: raw.updatedAt || raw.datetime || new Date().toISOString().slice(0, 19).replace("T", " "),
+        devicetoken: raw.devicetoken || getPersistentDeviceId()
+    };
+}
+
+async function fetchUserDetailsFromServer(jwtToken, userId) {
+    const cleanTok = cleanRawToken(jwtToken);
+    const uid = userId || extractUidFromJwt(cleanTok);
+    if (!cleanTok || !isNewServerJwt(cleanTok)) return null;
+    const meJson = await fetchNewApiJSON(`/api/v1/app/me`, { token: cleanTok, userId: String(uid) });
+    if (meJson && (meJson.id || meJson.fullName || meJson.phone)) {
+        return normalizeUserProfile(meJson, uid);
     }
     return null;
 }
