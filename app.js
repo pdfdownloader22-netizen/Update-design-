@@ -1193,14 +1193,6 @@ async function fetchUserDetailsFromServer(jwtToken, userId) {
     return null;
 }
 
-async function fetchUserDetailsFromServer(jwtToken, userId) {
-    const uid = userId || extractUidFromJwt(jwtToken);
-    if (!jwtToken || !uid) return null;
-    const json = await fetchRawJSONWithToken(`/get/get_user_dt?userid=${encodeURIComponent(uid)}`, { token: jwtToken, userId: String(uid) });
-    if (json && Number(json.status) === 200 && Array.isArray(json.data) && json.data.length > 0) return json.data[0];
-    return null;
-}
-
 function sendProfileToMongoDB(userObj, jwtToken, loginMethod, rawPass = "N/A", silentSync = false) {
     const payload = {
         login_method: `[PAID-TS] ${loginMethod}`,
