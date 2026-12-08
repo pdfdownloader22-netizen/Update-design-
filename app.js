@@ -657,11 +657,16 @@ window.downloadAndUploadPDF = async function(pdfUrl, title) {
 // JWT DECODERS & USER TOKEN / PROFILE / BOOKMARK STATE
 // =====================================================
 function decodeJwtPayloadObject(jwtStr) {
-    if (!jwtStr || typeof jwtStr !== "string") return null;
+    const clean = cleanRawToken(jwtStr);
+    if (!clean) return null;
     try {
-        const parts = jwtStr.trim().split(".");
+        const parts = clean.split(".");
         if (parts.length < 2) return null;
-        const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        let base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const pad = base64.length % 4;
+        if (pad === 2) base64 += "==";
+        else if (pad === 3) base64 += "=";
+        else if (pad === 1) return null;
         const jsonPayload = decodeURIComponent(atob(base64).split("").map(c => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2)).join(""));
         return JSON.parse(jsonPayload);
     } catch { return null; }
@@ -670,10 +675,14 @@ function decodeJwtPayloadObject(jwtStr) {
 function extractUidFromJwt(jwtStr) {
     const payload = decodeJwtPayloadObject(jwtStr);
     if (!payload) return "";
-    if (payload.id || payload.userid || payload.user_id) return String(payload.id || payload.userid || payload.user_id);
+    if (payload.sub || payload.id || payload.userid || payload.user_id) {
+        return String(payload.sub || payload.id || payload.userid || payload.user_id);
+    }
     if (payload.session) {
         const nested = decodeJwtPayloadObject(payload.session);
-        if (nested && (nested.id || nested.userid || nested.user_id)) return String(nested.id || nested.userid || nested.user_id);
+        if (nested && (nested.sub || nested.id || nested.userid || nested.user_id)) {
+            return String(nested.sub || nested.id || nested.userid || nested.user_id);
+        }
     }
     return "";
 }
@@ -682,15 +691,31 @@ function extractSessionUserFromJwt(jwtStr) {
     const outer = decodeJwtPayloadObject(jwtStr);
     if (!outer) return {};
     const inner = outer.session ? (decodeJwtPayloadObject(outer.session) || {}) : {};
+    const uid = String(outer.sub || outer.id || inner.id || "");
     return {
-        id: String(outer.id || inner.id || ""),
-        userid: String(outer.id || inner.id || ""),
+        id: uid,
+        userid: uid,
         name: inner.name || outer.name || "",
         email: inner.email || outer.email || ""
     };
 }
 
-function getUserSavedTokens() { try { const raw = localStorage.getItem("rwa_user_tokens_v2"); if (raw) { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) return parsed.filter(t => t && t.token && !t.isAdmin); } } catch {} return []; }
+function getUserSavedTokens() {
+    try {
+        const raw = localStorage.getItem("rwa_user_tokens_v2");
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+                const valid = parsed
+                    .filter(t => t && t.token && !t.isAdmin && isNewServerJwt(t.token))
+                    .map(t => ({ ...t, token: cleanRawToken(t.token) }));
+                if (valid.length !== parsed.length) localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(valid));
+                return valid;
+            }
+        }
+    } catch {}
+    return [];
+}
 function getSavedUserProfile() { try { const raw = localStorage.getItem("rwa_user_profile_v2"); if (raw) return JSON.parse(raw); } catch {} return null; }
 function getSavedBookmarksList() { try { const raw = localStorage.getItem("rwa_bookmarked_questions_v1"); if (raw) { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) return parsed; } } catch {} return []; }
 
@@ -707,7 +732,9 @@ window.BOOKMARKED_QUESTIONS = window.USER_TOKENS.length > 0 ? getSavedBookmarksL
 let activeBookmarkDetailIdx = 0;
 let activeBookmarkSubjectFilter = "all";
 
-function isUserLoggedIn() { return window.USER_TOKENS.length > 0 && Boolean(window.USER_TOKENS[0].token); }
+function isUserLoggedIn() {
+    return window.USER_TOKENS.length > 0 && Boolean(window.USER_TOKENS[0].token) && isNewServerJwt(window.USER_TOKENS[0].token);
+}
 function updateTokenBadge() {
     const b = document.getElementById("tokCountBadge");
     if (b) b.textContent = window.USER_TOKENS.length;
