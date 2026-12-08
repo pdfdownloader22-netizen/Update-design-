@@ -1,23 +1,23 @@
-// =========================================================
-// RWA PAID TEST SERIES APP - MASTER ENGINE (app.js)
-// Features: Read-Only Cloud Vault Fallback (Zero Student Writes),
-// Deleted-Series Live Recovery, 1-v-1 Challenge Detector,
-// Bookmark Personal Notes, Expired Token Guard, Clean Logout,
-// Dual-DB E2E Sync, Permanent IDB Storage & VIP Profile
-// =========================================================
-
 const BOT_API_BASE = "https://rwaweb-hp11.onrender.com";            // OLD DB (100% UNCHANGED)
 const NEW_BOT_API_BASE = "https://pdfsownlaoder.onrender.com";      // NEW UNLIMITED-DB + CONTENT VAULT
-const API_BASE = "https://rozgarapinew.teachx.in";
+
+// UPGRADED RWA v1 SERVER + CLOUDFLARE WORKER + LEGACY FALLBACK
+const WORKER_BASE = "https://wild-surf-3c1b.miniappr22.workers.dev";
+const WORKER_API_PROXY = `${WORKER_BASE}/api?url=`;
+window.WORKER_RAW_PROXY = `${WORKER_BASE}/proxy?url=`;
+
+const API_BASE = "https://api-prod.rojgarwithankit.co.in";
+const LEGACY_API_BASE = "https://rozgarapinew.teachx.in";
+const WEB_AUTH_BASE = "https://rojgarwithankit.co.in";
+const PDF_VIEWER_BASE = "https://pdf-viewer.project-forge.xyz/index.html";
 const AES_KEY = CryptoJS.enc.Utf8.parse("638udh3829162018");
 
-window.WORKER_RAW_PROXY = "https://proplayer.allswbatch22.workers.dev/proxy?url=";
 const RWA_DEDICATED_WORKER = "https://test.src22420.workers.dev/?url=";
-
 const TG_BOT_TOKEN = "8832643385:AAG5SZyJo7dDrvvK_dO_2pEOQK09OLeA6WM";
 const TG_CHANNEL_ID = "-1004454849047";
 
-const TS_LIST_CACHE_KEY = "rwa_paid_ts_list_cache_v1";
+const TS_LIST_CACHE_KEY = "rwa_paid_ts_list_cache_v3";
+const STORAGE_COOKIES_KEY = "rwa_session_cookies_v3";
 
 const RWA_CORS_SAFE_HEADERS = {
     "Client-Service": "Appx",
@@ -26,6 +26,210 @@ const RWA_CORS_SAFE_HEADERS = {
 };
 
 window.ACTIVE_CHALLENGE = null;
+let pendingOtpRequestId = "";
+let cachedCloudTokens = null;
+let cachedCloudTokensAt = 0;
+
+// --- NEW SERVER COOKIE JAR, DEVICE ID & HEADERS ENGINE ---
+function generateUUIDv4() {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+        const r = Math.random() * 16 | 0;
+        return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+    });
+}
+
+function getPersistentDeviceId() {
+    let did = localStorage.getItem("rwa_device_id_v3");
+    if (!did) { did = generateUUIDv4(); localStorage.setItem("rwa_device_id_v3", did); }
+    return did;
+}
+
+function getStoredRwaCookies() {
+    const baseCookie = "base_url=https%3A%2F%2Frozgarapinew.teachx.in%2F";
+    try {
+        const raw = localStorage.getItem(STORAGE_COOKIES_KEY);
+        if (!raw) return baseCookie;
+        const map = JSON.parse(raw);
+        if (!map.base_url) map.base_url = "https%3A%2F%2Frozgarapinew.teachx.in%2F";
+        return Object.entries(map).map(([k, v]) => `${k}=${v}`).join("; ");
+    } catch { return baseCookie; }
+}
+
+function saveRwaCookiesFromHeader(cookieHeaderStr) {
+    if (!cookieHeaderStr) return;
+    try {
+        const existing = JSON.parse(localStorage.getItem(STORAGE_COOKIES_KEY) || "{}");
+        cookieHeaderStr.split(";").forEach(pair => {
+            const idx = pair.indexOf("=");
+            if (idx > 0) {
+                const k = pair.slice(0, idx).trim(), v = pair.slice(idx + 1).trim();
+                if (k && v) existing[k] = v;
+            }
+        });
+        localStorage.setItem(STORAGE_COOKIES_KEY, JSON.stringify(existing));
+    } catch {}
+}
+
+function clearStoredRwaCookies() { localStorage.removeItem(STORAGE_COOKIES_KEY); }
+
+function cleanRawToken(tokenStr) {
+    if (!tokenStr || typeof tokenStr !== "string") return "";
+    return tokenStr.trim().replace(/^["']|["']$/g, "").replace(/^Authorization:\s*/i, "").replace(/^Bearer\s+/i, "").replace(/\s+/g, "").trim();
+}
+
+function isNewServerJwt(jwtStr) {
+    const payload = decodeJwtPayloadObject(jwtStr);
+    return Boolean(payload && (payload.sub || payload.did || payload.sid));
+}
+
+function extractDidFromJwt(jwtStr) {
+    const payload = decodeJwtPayloadObject(jwtStr);
+    return (payload && payload.did) ? String(payload.did) : getPersistentDeviceId();
+}
+
+function buildNewApiHeaders(tokenObj, includeJson = false, includeCookies = false, extraHeaders = {}) {
+    const rawTok = tokenObj && tokenObj.token ? cleanRawToken(tokenObj.token) : "";
+    const did = rawTok ? extractDidFromJwt(rawTok) : getPersistentDeviceId();
+    const headers = {
+        "Accept": "application/json",
+        "x-device-id": did,
+        "x-device-hw-id": did,
+        "x-platform": "web",
+        "x-os-version": "Android 13",
+        "x-device-model": "Chrome 126",
+        "x-app-version": "0.1.0",
+        "x-app-build": "web",
+        ...extraHeaders
+    };
+    if (includeJson) headers["Content-Type"] = "application/json";
+    if (rawTok) headers["Authorization"] = `Bearer ${rawTok}`;
+    if (includeCookies) headers["x-rwa-cookie"] = getStoredRwaCookies();
+    return headers;
+}
+
+async function workerApiFetch(targetUrl, options = {}) {
+    try {
+        const res = await fetch(WORKER_API_PROXY + encodeURIComponent(targetUrl), {
+            method: options.method || "GET",
+            headers: options.headers || {},
+            body: options.body || undefined
+        });
+        const setCookie = res.headers.get("x-rwa-set-cookie");
+        if (setCookie) saveRwaCookiesFromHeader(setCookie);
+        const text = await res.text();
+        let data = null;
+        try { data = JSON.parse(text); } catch { data = text; }
+        return { ok: res.ok, status: res.status, data, networkError: false };
+    } catch (e) {
+        return { ok: false, status: 0, data: null, networkError: true, error: e.message };
+    }
+}
+
+async function tryRefreshSessionToken() {
+    if (!getStoredRwaCookies().includes("rwa_app_refresh=")) return null;
+    const res = await workerApiFetch(`${WEB_AUTH_BASE}/api/app-session/refresh`, {
+        method: "POST",
+        headers: buildNewApiHeaders(null, true, true),
+        body: "{}"
+    });
+    if (res.ok && res.data && res.data.accessToken) {
+        const newTok = cleanRawToken(res.data.accessToken);
+        if (window.USER_TOKENS && window.USER_TOKENS.length > 0) {
+            window.USER_TOKENS[0].token = newTok;
+            localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(window.USER_TOKENS));
+            idbSetItem("rwa_user_tokens_v2", window.USER_TOKENS);
+        }
+        return newTok;
+    }
+    return null;
+}
+
+async function fetchNewApiJSON(endpoint, tokenObj, options = {}) {
+    const statusBadge = document.getElementById("apiStatus");
+    const useTok = tokenObj === null ? null : (tokenObj || window.state.activeTokenObj || window.USER_TOKENS[0] || null);
+    const fullUrl = endpoint.startsWith("http") ? endpoint : `${API_BASE}${endpoint}`;
+
+    const doReq = (tok) => workerApiFetch(fullUrl, {
+        method: options.method || "GET",
+        headers: buildNewApiHeaders(tok, Boolean(options.body), Boolean(options.includeCookies), options.extraHeaders || {}),
+        body: options.body || undefined
+    });
+
+    let res = await doReq(useTok);
+    if (res.status === 401 && useTok && !useTok.isAdmin) {
+        const refreshed = await tryRefreshSessionToken();
+        if (refreshed) {
+            useTok.token = refreshed;
+            res = await doReq(useTok);
+        }
+    }
+
+    if (res.ok && res.data && typeof res.data === "object") {
+        if (statusBadge) statusBadge.textContent = "Live";
+        return res.data;
+    }
+    if (statusBadge && res.networkError) statusBadge.textContent = "Vault";
+    return null;
+}
+
+async function fetchPaginatedItems(baseEndpoint, tokenObj, maxPages = 8) {
+    let items = [], cursor = null;
+    for (let page = 0; page < maxPages; page++) {
+        const sep = baseEndpoint.includes("?") ? "&" : "?";
+        const url = cursor ? `${baseEndpoint}${sep}cursor=${encodeURIComponent(cursor)}` : baseEndpoint;
+        const res = await fetchNewApiJSON(url, tokenObj);
+        if (!res || !Array.isArray(res.items)) break;
+        items = items.concat(res.items);
+        if (!res.nextCursor) break;
+        cursor = res.nextCursor;
+    }
+    return items;
+}
+
+async function fetchCloudTokensFromDB(force = false) {
+    if (!force && cachedCloudTokens && Date.now() - cachedCloudTokensAt < 60000) return cachedCloudTokens;
+    const ctrl = new AbortController();
+    const tmr = setTimeout(() => ctrl.abort(), 9000);
+    try {
+        const res = await fetch(`${BOT_API_BASE}/api/get_tokens`, { signal: ctrl.signal });
+        clearTimeout(tmr);
+        const json = await res.json();
+        const rawArr = Array.isArray(json) ? json : ((json && (json.tokens || json.data)) || []);
+        const activeList = [], expiredList = [];
+        rawArr.forEach((t, idx) => {
+            if (!t) return;
+            const rawTok = cleanRawToken(typeof t === "string" ? t : (t.token || t.jwt_token || t.jwt || t.accessToken || t.access_token || ""));
+            if (!rawTok || !isNewServerJwt(rawTok)) return;
+            const obj = { id: `db_tok_${idx}`, label: "Cloud Server", userId: String(t.userId || t.user_id || t.id || extractUidFromJwt(rawTok)), token: rawTok, isAdmin: true };
+            if (typeof window.rwaIsJwtExpired === "function" && window.rwaIsJwtExpired(rawTok, 10)) expiredList.push(obj);
+            else activeList.push(obj);
+        });
+        cachedCloudTokens = [...activeList, ...expiredList.slice(0, 5)];
+        cachedCloudTokensAt = Date.now();
+        return cachedCloudTokens;
+    } catch { clearTimeout(tmr); return cachedCloudTokens || []; }
+}
+
+async function getAllTokensForSeries(forceDb = false) {
+    const dbToks = await fetchCloudTokensFromDB(forceDb);
+    const seen = new Set(), out = [];
+    for (const t of [...(window.USER_TOKENS || []), ...dbToks]) {
+        const clean = cleanRawToken(t && t.token);
+        if (clean && isNewServerJwt(clean) && !seen.has(clean)) {
+            seen.add(clean);
+            out.push({ ...t, token: clean });
+        }
+    }
+    return out;
+}
+
+function getSeriesBoundToken(seriesId) {
+    const sid = String(seriesId || (window.state && window.state.activeSeriesId) || "").trim();
+    if (sid && window.state.seriesTokenMap && window.state.seriesTokenMap[sid]) return window.state.seriesTokenMap[sid];
+    if (window.state.activeComboId && window.state.seriesTokenMap && window.state.seriesTokenMap[window.state.activeComboId]) return window.state.seriesTokenMap[window.state.activeComboId];
+    return (window.state && window.state.activeTokenObj) || (window.USER_TOKENS && window.USER_TOKENS[0]) || null;
+}
 
 // =====================================================
 // SKELETON LOADERS & LOCAL CACHE HELPERS
@@ -113,7 +317,7 @@ async function restoreFromPermanentIDB() {
     try {
         const idbTokens = await idbGetItem("rwa_user_tokens_v2");
         if (Array.isArray(idbTokens) && idbTokens.length > 0 && window.USER_TOKENS.length === 0) {
-            window.USER_TOKENS = idbTokens.filter(t => t && t.token && !t.isAdmin);
+            window.USER_TOKENS = idbTokens.filter(t => t && t.token && !t.isAdmin && isNewServerJwt(t.token));
             localStorage.setItem("rwa_user_tokens_v2", JSON.stringify(window.USER_TOKENS));
         }
 
